@@ -1,5 +1,4 @@
 """Panel web del MSP: acceso, estado, clientes y dominios, ajustes (buzón, ConnectWise, general, usuarios) y registro."""
-import asyncio
 import hashlib
 import ipaddress
 import os
@@ -96,24 +95,18 @@ def client_key(ip):
     return ip
 
 
-def fails(key, window=300):
-    n, t0 = FAILS.get(key, (0, 0.0))
-    return n if time.time() - t0 < window else 0
-
-
-def table_full():
-    """Si la tabla está llena solo se purgan entradas caducadas; si sigue llena se deniega el acceso (falla cerrado)."""
-    if len(FAILS) > FAILS_MAX:
-        for k in [k for k, (_, t) in FAILS.items() if time.time() - t >= 900]:
+def attempt(key, window):
+    """Cuenta un intento ANTES de comprobar la contraseña (sin await de por medio, así no hay carreras).
+    Devuelve (intentos en la ventana, segundos desde el intento anterior)."""
+    now = time.time()
+    n, t0, last = FAILS.get(key, (0, now, 0.0))
+    if now - t0 >= window:
+        n, t0 = 0, now
+    FAILS[key] = (n + 1, t0, now)
+    if len(FAILS) > FAILS_MAX:  # tabla acotada: se descartan las entradas más antiguas, nunca se bloquea a todos
+        for k in sorted(FAILS, key=lambda k: FAILS[k][2])[:FAILS_MAX // 2]:
             FAILS.pop(k, None)
-    return len(FAILS) > FAILS_MAX
-
-
-def register_fail(key, window=300):
-    n, t0 = FAILS.get(key, (0, 0.0))
-    if time.time() - t0 >= window:
-        n, t0 = 0, time.time()
-    FAILS[key] = (n + 1, t0)
+    return n + 1, now - last
 
 
 def flash(request, kind, msg):
@@ -162,19 +155,17 @@ async def login(request: Request):
     ip = request.client.host if request.client else "?"
     f = await request.form()
     uname = f.get("username", "").strip()
-    # Equipo: bloqueo de 5 min tras 10 fallos. Cuenta: espera creciente tras 5 fallos (de cualquier equipo)
-    # y bloqueo solo ante un ataque masivo (100 fallos en 15 min), para que nadie pueda bloquearla sin esfuerzo.
-    kip, kuser = "ip:" + client_key(ip), "user:" + uname.lower()[:60]
-    if table_full() or fails(kip) >= 10 or fails(kuser, 900) >= 100:
-        flash(request, "error", "Demasiados intentos fallidos. Espera unos minutos.")
-        return go("/login")
-    nu = fails(kuser, 900)
-    if nu >= 5:
-        await asyncio.sleep(min(2 ** (nu - 5), 10))
+    # Equipo: como mucho 10 intentos cada 5 min. Cuenta (venga de donde venga): tras 5 intentos en 15 min,
+    # hay que esperar entre intento e intento (2, 4, 8… hasta 60 s); se rechaza sin esperar, no se bloquea.
+    kip = "ip:" + client_key(ip)
+    n_ip, _ = attempt(kip, 300)
     u = db.q1("SELECT * FROM msp_user WHERE username=%s", (uname,))
+    kuser = "user:" + u["username"] if u else None  # solo cuentas que existen: nombres inventados no llenan la tabla
+    n_user, gap = attempt(kuser, 900) if kuser else (0, 0.0)
+    if n_ip > 10 or (n_user > 5 and gap < min(2 ** (n_user - 5), 60)):
+        flash(request, "error", "Demasiados intentos. Espera un momento y vuelve a probar.")
+        return go("/login")
     if not u or not db.check_pw(f.get("password", ""), u["pass_hash"]):
-        register_fail(kip)
-        register_fail(kuser, 900)
         db.audit(uname[:60], "acceso", f"Intento fallido desde {ip}")
         flash(request, "error", "Usuario o contraseña incorrectos.")
         return go("/login")
