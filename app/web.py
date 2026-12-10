@@ -60,8 +60,36 @@ def _startup():
 
 
 # ---------- utilidades ----------
+def _fp(pass_hash):
+    return hashlib.sha256(pass_hash.encode()).hexdigest()[:16]
+
+
 def user_of(request):
-    return request.session.get("user")
+    """Usuario de la sesión, solo si sigue existiendo y no ha cambiado su contraseña desde que entró."""
+    name, fp = request.session.get("user"), request.session.get("fp")
+    if not name:
+        return None
+    u = db.q1("SELECT pass_hash FROM msp_user WHERE username=%s", (name,))
+    if not u or _fp(u["pass_hash"]) != fp:
+        request.session.clear()
+        return None
+    return name
+
+
+CW_SITE_RE = re.compile(r"^([a-z0-9-]+\.)*myconnectwise\.net$")
+CW_EXTRA_SITES = {x.strip().lower() for x in os.environ.get("CW_EXTRA_SITES", "").split(",") if x.strip()}
+
+
+def throttled(key):
+    n, t0 = FAILS.get(key, (0, 0.0))
+    return n >= 5 and time.time() - t0 < 300
+
+
+def register_fail(key):
+    n, t0 = FAILS.get(key, (0, 0.0))
+    if time.time() - t0 >= 300:
+        n, t0 = 0, time.time()
+    FAILS[key] = (n + 1, t0)
 
 
 def flash(request, kind, msg):
@@ -108,20 +136,24 @@ def login_form(request: Request):
 @app.post("/login")
 async def login(request: Request):
     ip = request.client.host if request.client else "?"
-    n, t0 = FAILS.get(ip, (0, time.time()))
-    if n >= 5 and time.time() - t0 < 300:
+    f = await request.form()
+    uname = f.get("username", "").strip()
+    keys = ("ip:" + ip, "user:" + uname.lower())
+    if any(throttled(k) for k in keys):
         flash(request, "error", "Demasiados intentos fallidos. Espera 5 minutos.")
         return go("/login")
-    f = await request.form()
-    u = db.q1("SELECT * FROM msp_user WHERE username=%s", (f.get("username", "").strip(),))
+    u = db.q1("SELECT * FROM msp_user WHERE username=%s", (uname,))
     if not u or not db.check_pw(f.get("password", ""), u["pass_hash"]):
-        FAILS[ip] = (n + 1, t0 if n else time.time())
-        db.audit(f.get("username", "")[:60], "acceso", f"Intento fallido desde {ip}")
+        for k in keys:
+            register_fail(k)
+        db.audit(uname[:60], "acceso", f"Intento fallido desde {ip}")
         flash(request, "error", "Usuario o contraseña incorrectos.")
         return go("/login")
-    FAILS.pop(ip, None)
+    for k in keys:
+        FAILS.pop(k, None)
     request.session.clear()
     request.session["user"] = u["username"]
+    request.session["fp"] = _fp(u["pass_hash"])
     db.q("UPDATE msp_user SET last_login=now() WHERE id=%s", (u["id"],))
     db.audit(u["username"], "acceso", f"Entrada desde {ip}")
     return go("/")
@@ -364,7 +396,16 @@ async def ajustes_buzon_post(request: Request):
     keys = ["mail_protocol", "imap_host", "imap_port", "imap_security", "imap_user", "imap_password",
             "graph_tenant_id", "graph_client_id", "graph_client_secret", "graph_mailbox",
             "gmail_credentials", "gmail_delegated_user", "reports_folder", "archive_folder"]
-    db.save_settings({k: f.get(k, "") for k in keys}, user)
+    vals = {k: f.get(k, "") for k in keys}
+    s = db.get_settings()
+    # Si cambia el destino de la conexión, el secreto guardado no se reutiliza: hay que volver a escribirlo
+    for dest, secret in ((("imap_host", "imap_port", "imap_security", "imap_user"), "imap_password"),
+                         (("graph_tenant_id", "graph_client_id"), "graph_client_secret")):
+        moved = any(vals[k].strip() and vals[k].strip() != s[k] for k in dest)
+        if moved and not vals[secret].strip() and s[secret]:
+            db.clear_secret(secret, user)
+            flash(request, "error", "Has cambiado el servidor o el usuario: vuelve a escribir la contraseña o el secreto.")
+    db.save_settings(vals, user)
     if f.get("accion") == "probar":
         ok, msg = mailbox.test_connection(db.get_settings())
         db.audit(user, "buzón", ("Prueba correcta: " if ok else "Prueba fallida: ") + msg)
@@ -396,8 +437,19 @@ async def ajustes_cw_post(request: Request):
     f = await request.form()
     vals = {k: f.get(k, "") for k in ("cw_site", "cw_company", "cw_public_key", "cw_private_key", "cw_client_id")}
     s = db.get_settings()
-    if vals["cw_site"].strip() != s["cw_site"] or vals["cw_company"].strip() != s["cw_company"]:
+    site = re.sub(r"^https?://", "", vals["cw_site"].strip().lower()).split("/")[0]
+    if site and not (CW_SITE_RE.match(site) or site in CW_EXTRA_SITES):
+        flash(request, "error", "El sitio debe ser de ConnectWise (…myconnectwise.net). Para un servidor propio, "
+                                "añádelo a la variable CW_EXTRA_SITES del .env.")
+        return go("/ajustes/connectwise")
+    vals["cw_site"] = site
+    if site != s["cw_site"] or vals["cw_company"].strip() != s["cw_company"]:
         vals["cw_codebase"] = ""
+        # nuevo destino: no se reutilizan las claves guardadas
+        if s["cw_site"] and not (vals["cw_public_key"].strip() and vals["cw_private_key"].strip()):
+            db.clear_secret("cw_public_key", user)
+            db.clear_secret("cw_private_key", user)
+            flash(request, "error", "Has cambiado el sitio o la empresa: vuelve a escribir las dos claves.")
     if f.get("tipos_mostrados"):
         vals["cw_agreement_type_ids"] = ",".join(sorted(f.getlist("tipo"), key=int))
     db.save_settings(vals, user)
@@ -445,7 +497,9 @@ async def ajustes_usuarios_post(request: Request, op: str):
         if not db.check_pw(f.get("actual", ""), me["pass_hash"]) or len(f.get("nueva", "")) < 12:
             flash(request, "error", "La contraseña actual no es correcta o la nueva tiene menos de 12 caracteres.")
         else:
-            db.q("UPDATE msp_user SET pass_hash=%s WHERE id=%s", (db.hash_pw(f["nueva"]), me["id"]))
+            new_hash = db.hash_pw(f["nueva"])
+            db.q("UPDATE msp_user SET pass_hash=%s WHERE id=%s", (new_hash, me["id"]))
+            request.session["fp"] = _fp(new_hash)  # esta sesión sigue; las demás quedan cerradas
             db.audit(user, "usuarios", "Cambio de contraseña propia")
             flash(request, "ok", "Contraseña cambiada.")
     elif op == "borrar":
