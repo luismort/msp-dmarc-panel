@@ -95,18 +95,28 @@ def client_key(ip):
     return ip
 
 
-def attempt(key, window):
-    """Cuenta un intento ANTES de comprobar la contraseña (sin await de por medio, así no hay carreras).
-    Devuelve (intentos en la ventana, segundos desde el intento anterior)."""
+ACCOUNTS = {}  # contadores por cuenta: solo cuentas reales, así que está acotada y nunca se descarta nada
+
+
+def peek(table, key, window):
+    """(comprobaciones de contraseña en la ventana, momento de la última)."""
+    n, t0, last = table.get(key, (0, 0.0, 0.0))
+    return (n if time.time() - t0 < window else 0), last
+
+
+def record(table, key, window):
     now = time.time()
-    n, t0, last = FAILS.get(key, (0, now, 0.0))
+    n, t0, _ = table.get(key, (0, now, 0.0))
     if now - t0 >= window:
         n, t0 = 0, now
-    FAILS[key] = (n + 1, t0, now)
-    if len(FAILS) > FAILS_MAX:  # tabla acotada: se descartan las entradas más antiguas, nunca se bloquea a todos
-        for k in sorted(FAILS, key=lambda k: FAILS[k][2])[:FAILS_MAX // 2]:
+    table[key] = (n + 1, t0, now)
+    if table is FAILS and len(FAILS) > FAILS_MAX:
+        # primero se quitan las ventanas caducadas; solo si sigue llena se quitan las IP más antiguas
+        # (la protección por cuenta está en ACCOUNTS y no se ve afectada)
+        for k in [k for k, (_, t, _l) in FAILS.items() if now - t >= window]:
             FAILS.pop(k, None)
-    return n + 1, now - last
+        for k in sorted(FAILS, key=lambda k: FAILS[k][2])[:max(0, len(FAILS) - FAILS_MAX)]:
+            FAILS.pop(k, None)
 
 
 def flash(request, kind, msg):
@@ -157,20 +167,26 @@ async def login(request: Request):
     uname = f.get("username", "").strip()
     # Equipo: como mucho 10 intentos cada 5 min. Cuenta (venga de donde venga): tras 5 intentos en 15 min,
     # hay que esperar entre intento e intento (2, 4, 8… hasta 60 s); se rechaza sin esperar, no se bloquea.
-    kip = "ip:" + client_key(ip)
-    n_ip, _ = attempt(kip, 300)
+    # Entre la comprobación y el registro no hay ningún await: dos peticiones simultáneas no pueden colarse.
+    # Solo cuentan las comprobaciones reales de contraseña (los rechazos por exceso no alargan la espera).
+    generic = "Usuario o contraseña incorrectos, o demasiados intentos seguidos: espera un momento y vuelve a probar."
+    kip = client_key(ip)
     u = db.q1("SELECT * FROM msp_user WHERE username=%s", (uname,))
-    kuser = "user:" + u["username"] if u else None  # solo cuentas que existen: nombres inventados no llenan la tabla
-    n_user, gap = attempt(kuser, 900) if kuser else (0, 0.0)
-    if n_ip > 10 or (n_user > 5 and gap < min(2 ** (n_user - 5), 60)):
-        flash(request, "error", "Demasiados intentos. Espera un momento y vuelve a probar.")
+    kuser = u["username"] if u else None
+    n_ip, _ = peek(FAILS, kip, 300)
+    n_user, last = peek(ACCOUNTS, kuser, 900) if kuser else (0, 0.0)
+    if n_ip >= 10 or (n_user >= 5 and time.time() - last < min(2 ** (n_user - 4), 60)):
+        flash(request, "error", generic)  # mismo mensaje que con contraseña mala: no revela qué cuentas existen
         return go("/login")
+    record(FAILS, kip, 300)
+    if kuser:
+        record(ACCOUNTS, kuser, 900)
     if not u or not db.check_pw(f.get("password", ""), u["pass_hash"]):
         db.audit(uname[:60], "acceso", f"Intento fallido desde {ip}")
-        flash(request, "error", "Usuario o contraseña incorrectos.")
+        flash(request, "error", generic)
         return go("/login")
     FAILS.pop(kip, None)
-    FAILS.pop(kuser, None)
+    ACCOUNTS.pop(kuser, None)
     request.session.clear()
     request.session["user"] = u["username"]
     request.session["fp"] = _fp(u["pass_hash"])
