@@ -1,5 +1,7 @@
 """Panel web del MSP: acceso, estado, clientes y dominios, ajustes (buzón, ConnectWise, general, usuarios) y registro."""
+import asyncio
 import hashlib
+import ipaddress
 import os
 import re
 import time
@@ -80,19 +82,36 @@ CW_SITE_RE = re.compile(r"^([a-z0-9-]+\.)*myconnectwise\.net$")
 CW_EXTRA_SITES = {x.strip().lower() for x in os.environ.get("CW_EXTRA_SITES", "").split(",") if x.strip()}
 
 
-def throttled(key):
+FAILS_MAX = 5000
+
+
+def client_key(ip):
+    """IPv4 tal cual; IPv6 agrupada por /64 (un atacante suele tener la /64 entera)."""
+    try:
+        addr = ipaddress.ip_address(ip)
+        if addr.version == 6:
+            return str(ipaddress.ip_network(f"{ip}/64", strict=False))
+    except ValueError:
+        pass
+    return ip
+
+
+def fails(key, window=300):
     n, t0 = FAILS.get(key, (0, 0.0))
-    return n >= 5 and time.time() - t0 < 300
+    return n if time.time() - t0 < window else 0
 
 
-def register_fail(key):
-    if len(FAILS) > 5000:  # limpia entradas caducadas para que no crezca sin límite
-        for k in [k for k, (_, t) in FAILS.items() if time.time() - t >= 300]:
+def table_full():
+    """Si la tabla está llena solo se purgan entradas caducadas; si sigue llena se deniega el acceso (falla cerrado)."""
+    if len(FAILS) > FAILS_MAX:
+        for k in [k for k, (_, t) in FAILS.items() if time.time() - t >= 900]:
             FAILS.pop(k, None)
-        if len(FAILS) > 5000:
-            FAILS.clear()
+    return len(FAILS) > FAILS_MAX
+
+
+def register_fail(key, window=300):
     n, t0 = FAILS.get(key, (0, 0.0))
-    if time.time() - t0 >= 300:
+    if time.time() - t0 >= window:
         n, t0 = 0, time.time()
     FAILS[key] = (n + 1, t0)
 
@@ -143,20 +162,24 @@ async def login(request: Request):
     ip = request.client.host if request.client else "?"
     f = await request.form()
     uname = f.get("username", "").strip()
-    # por IP y por pareja IP+usuario: otro equipo no puede bloquear la cuenta de nadie
-    keys = ("ip:" + ip, f"ipuser:{ip}:{uname.lower()[:60]}")
-    if any(throttled(k) for k in keys):
-        flash(request, "error", "Demasiados intentos fallidos. Espera 5 minutos.")
+    # Equipo: bloqueo de 5 min tras 10 fallos. Cuenta: espera creciente tras 5 fallos (de cualquier equipo)
+    # y bloqueo solo ante un ataque masivo (100 fallos en 15 min), para que nadie pueda bloquearla sin esfuerzo.
+    kip, kuser = "ip:" + client_key(ip), "user:" + uname.lower()[:60]
+    if table_full() or fails(kip) >= 10 or fails(kuser, 900) >= 100:
+        flash(request, "error", "Demasiados intentos fallidos. Espera unos minutos.")
         return go("/login")
+    nu = fails(kuser, 900)
+    if nu >= 5:
+        await asyncio.sleep(min(2 ** (nu - 5), 10))
     u = db.q1("SELECT * FROM msp_user WHERE username=%s", (uname,))
     if not u or not db.check_pw(f.get("password", ""), u["pass_hash"]):
-        for k in keys:
-            register_fail(k)
+        register_fail(kip)
+        register_fail(kuser, 900)
         db.audit(uname[:60], "acceso", f"Intento fallido desde {ip}")
         flash(request, "error", "Usuario o contraseña incorrectos.")
         return go("/login")
-    for k in keys:
-        FAILS.pop(k, None)
+    FAILS.pop(kip, None)
+    FAILS.pop(kuser, None)
     request.session.clear()
     request.session["user"] = u["username"]
     request.session["fp"] = _fp(u["pass_hash"])
