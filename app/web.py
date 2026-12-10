@@ -86,6 +86,11 @@ def throttled(key):
 
 
 def register_fail(key):
+    if len(FAILS) > 5000:  # limpia entradas caducadas para que no crezca sin límite
+        for k in [k for k, (_, t) in FAILS.items() if time.time() - t >= 300]:
+            FAILS.pop(k, None)
+        if len(FAILS) > 5000:
+            FAILS.clear()
     n, t0 = FAILS.get(key, (0, 0.0))
     if time.time() - t0 >= 300:
         n, t0 = 0, time.time()
@@ -138,7 +143,8 @@ async def login(request: Request):
     ip = request.client.host if request.client else "?"
     f = await request.form()
     uname = f.get("username", "").strip()
-    keys = ("ip:" + ip, "user:" + uname.lower())
+    # por IP y por pareja IP+usuario: otro equipo no puede bloquear la cuenta de nadie
+    keys = ("ip:" + ip, f"ipuser:{ip}:{uname.lower()[:60]}")
     if any(throttled(k) for k in keys):
         flash(request, "error", "Demasiados intentos fallidos. Espera 5 minutos.")
         return go("/login")
