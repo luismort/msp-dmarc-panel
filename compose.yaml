@@ -1,0 +1,88 @@
+# DMARC para MSP — despliegue completo en un solo servidor (Docker Compose v2)
+# Copiar .env.example a .env, rellenarlo y ejecutar: docker compose up -d --build
+
+x-app-env: &app-env
+  PG_HOST: db
+  PG_USER: dmarc
+  PG_DATABASE: dmarc
+  PG_PASSWORD: ${PG_PASSWORD:?Falta PG_PASSWORD en .env}
+  APP_SECRET_KEY: ${APP_SECRET_KEY:?Falta APP_SECRET_KEY en .env}
+  GRAFANA_DB_PASSWORD: ${GRAFANA_DB_PASSWORD:-}
+  TZ_NAME: ${TZ_NAME:-Europe/Madrid}
+
+services:
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: dmarc
+      POSTGRES_USER: dmarc
+      POSTGRES_PASSWORD: ${PG_PASSWORD:?Falta PG_PASSWORD en .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dmarc -d dmarc"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  panel:
+    build: .
+    image: dmarc-msp:local
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      <<: *app-env
+      ADMIN_USER: ${ADMIN_USER:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Falta ADMIN_PASSWORD en .env}
+      COOKIE_SECURE: ${COOKIE_SECURE:-0}
+    ports:
+      - "${BIND_IP:-127.0.0.1}:${PANEL_PORT:-8080}:8080"
+    volumes:
+      - appdata:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/salud')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  worker:
+    image: dmarc-msp:local
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      panel:
+        condition: service_started
+    environment:
+      <<: *app-env
+    command: ["python", "-m", "app.worker"]
+    volumes:
+      - appdata:/data
+
+  grafana:
+    image: grafana/grafana:11.3.1
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:?Falta GRAFANA_PASSWORD en .env}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GRAFANA_DB_PASSWORD: ${GRAFANA_DB_PASSWORD:?Falta GRAFANA_DB_PASSWORD en .env}
+    ports:
+      - "${BIND_IP:-127.0.0.1}:${GRAFANA_PORT:-3000}:3000"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+
+volumes:
+  pgdata:
+  grafana_data:
+  appdata:

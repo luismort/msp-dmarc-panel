@@ -1,0 +1,11 @@
+msp-dmarc-panel
+Copyright 2026 Libertia IT
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+It builds on parsedmarc (https://github.com/domainaware/parsedmarc),
+Copyright Sean Whalen and contributors, Apache License 2.0:
+- the Docker image ghcr.io/domainaware/parsedmarc:11.3.0 is used as base image;
+- grafana/dashboards/dmarc-clientes.json is derived from parsedmarc's
+  dashboards/grafana/Grafana-DMARC_Reports-PostgreSQL.json (tag 11.3.0),
+  modified to use the "dmarc-pg" data source and to add a per-client filter.
