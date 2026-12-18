@@ -35,13 +35,68 @@ def parse_tags(rec):
     return tags
 
 
-def check(domain, rua_address=""):
+def spf_lookups(domain, _seen=None, _depth=0):
+    """Cuenta las consultas DNS del SPF siguiendo include y redirect (RFC 7208 §4.6.4).
+    Devuelve (consultas, consultas vacías, nombres que no se pueden resolver)."""
+    seen = _seen if _seen is not None else set()
+    if domain in seen or _depth > 10:
+        return 0, 0, []
+    seen.add(domain)
+    recs = [r for r in (_txt(domain) or []) if r.lower().startswith("v=spf1")]
+    if len(recs) != 1:
+        return 0, 0, ([domain] if _depth else [])
+    n, voids, errs = 0, 0, []
+    for tok in recs[0].split()[1:]:
+        t = tok.lstrip("+-~?").lower()
+        mech, _, arg = t.partition(":") if ":" in t else t.partition("=")
+        mech = mech.split("/")[0]
+        arg = arg.split("/")[0] if mech in ("a", "mx") else arg
+        if mech in ("include", "redirect"):
+            n += 1
+            sub_n, sub_v, sub_e = spf_lookups(arg, seen, _depth + 1)
+            if sub_n == 0 and sub_e:
+                voids += 1
+            n, voids, errs = n + sub_n, voids + sub_v, errs + sub_e
+        elif mech in ("a", "mx", "ptr", "exists"):
+            n += 1
+    return n, voids, errs
+
+
+def dkim_bits(rec):
+    """Longitud de la clave pública DKIM en bits (0 = revocada, None = no se puede leer)."""
+    import base64
+    p = parse_tags(rec).get("p", "").replace(" ", "")
+    if not p:
+        return 0
+    try:
+        from cryptography.hazmat.primitives.serialization import load_der_public_key
+        key = load_der_public_key(base64.b64decode(p + "=" * (-len(p) % 4)))
+        return getattr(key, "key_size", None) or 256  # ed25519 no tiene key_size: es segura
+    except Exception:
+        return None
+
+
+def mta_sts_policy(domain):
+    """(modo, error) de la política MTA-STS publicada por HTTPS."""
+    import requests
+    try:
+        r = requests.get(f"https://mta-sts.{domain}/.well-known/mta-sts.txt", timeout=10, allow_redirects=False)
+        if r.status_code != 200:
+            return None, f"responde {r.status_code}"
+        modo = next((l.split(":", 1)[1].strip().lower() for l in r.text.splitlines()
+                     if l.lower().startswith("mode:")), None)
+        return modo, (None if modo in ("enforce", "testing", "none") else "sin modo válido")
+    except requests.RequestException as e:
+        return None, e.__class__.__name__
+
+
+def check(domain, rua_address="", selectores=None):
     domain = domain.strip().lower().rstrip(".")
     rua_address = (rua_address or "").strip().lower()
     issues = []
 
-    def add(level, que, como):
-        issues.append({"nivel": level, "que": que, "como": como})
+    def add(level, que, como, codigo=""):
+        issues.append({"nivel": level, "que": que, "como": como, "codigo": codigo or que[:40]})
 
     data = {"domain": domain}
     recs = _txt(f"_dmarc.{domain}")
@@ -56,10 +111,10 @@ def check(domain, rua_address=""):
 
     if not dm:
         add("critico", "No tiene registro DMARC: cualquiera puede suplantar este dominio y no recibimos informes.",
-            f"Crear en la zona DNS del cliente un registro TXT con nombre _dmarc.{domain} y valor: {sugerido}")
+            f"Crear en la zona DNS del cliente un registro TXT con nombre _dmarc.{domain} y valor: {sugerido}", "dmarc_falta")
     elif len(dm) > 1:
         add("critico", "Tiene varios registros DMARC; los servidores de correo los ignoran todos.",
-            f"Dejar un único registro TXT en _dmarc.{domain}.")
+            f"Dejar un único registro TXT en _dmarc.{domain}.", "dmarc_varios")
     else:
         t = parse_tags(dm[0])
         data["dmarc_tags"] = t
@@ -67,22 +122,22 @@ def check(domain, rua_address=""):
         if p == "none":
             add("aviso", "Política p=none: solo se observa; no protege contra la suplantación.",
                 "Cuando los informes muestren que todos los envíos legítimos pasan DMARC, subir a p=quarantine y "
-                "después a p=reject (cambio con aprobación).")
+                "después a p=reject (cambio con aprobación).", "dmarc_none")
         elif p == "quarantine":
             add("info", "Política p=quarantine: el correo falso va a la carpeta de spam.",
-                "Siguiente paso: p=reject cuando no haya fallos legítimos durante 30 días.")
+                "Siguiente paso: p=reject cuando no haya fallos legítimos durante 30 días.", "dmarc_quarantine")
         elif p != "reject":
             add("critico", f"La política no es válida (p={p or 'vacío'}).",
-                "Corregir el registro: p debe ser none, quarantine o reject.")
+                "Corregir el registro: p debe ser none, quarantine o reject.", "dmarc_invalida")
         if t.get("pct") and t.get("pct") != "100":
             add("aviso", f"pct={t['pct']}: la política solo se aplica a una parte del correo "
-                         "(pct desaparece en la nueva norma DMARCbis).", "Quitar pct= en el próximo cambio de fase.")
+                         "(pct desaparece en la nueva norma DMARCbis).", "Quitar pct= en el próximo cambio de fase.", "dmarc_pct")
         rua = [u.strip().lower().removeprefix("mailto:").split("!")[0] for u in t.get("rua", "").split(",") if u.strip()]
         data["rua"] = rua
         if rua_address and rua_address not in rua:
             add("aviso", "Los informes DMARC de este dominio no llegan a la plataforma.",
                 f"Añadir mailto:{rua_address} a la etiqueta rua= del registro _dmarc.{domain} "
-                "(se puede mantener la dirección actual, separadas por coma).")
+                "(se puede mantener la dirección actual, separadas por coma).", "rua_falta")
         elif rua_address:
             rdom = rua_address.split("@")[1]
             if not (domain == rdom or domain.endswith("." + rdom)):
@@ -93,46 +148,107 @@ def check(domain, rua_address=""):
                     add("critico", f"Falta la autorización para recibir sus informes en {rdom}: muchos proveedores "
                                    "(Microsoft, Yahoo…) no los enviarán.",
                         f"En la zona DNS de {rdom} (la del MSP, no la del cliente) crear un TXT con nombre "
-                        f"*._report._dmarc.{rdom} y valor v=DMARC1 (un solo registro sirve para todos los clientes).")
+                        f"*._report._dmarc.{rdom} y valor v=DMARC1 (un solo registro sirve para todos los clientes).",
+                        "autorizacion_externa")
         elif not rua:
-            add("aviso", "El registro DMARC no pide informes (no tiene rua=).", "Añadir rua=mailto:<dirección de informes>.")
+            add("aviso", "El registro DMARC no pide informes (no tiene rua=).", "Añadir rua=mailto:<dirección de informes>.",
+                "rua_vacio")
         if t.get("ruf"):
             add("info", "Pide informes forenses (ruf=): casi nadie los envía y pueden contener datos personales.",
-                "Quitar la etiqueta ruf= del registro.")
+                "Quitar la etiqueta ruf= del registro.", "ruf")
 
     if len(spf) > 1:
         add("critico", "Tiene varios registros SPF, así que SPF falla siempre.",
-            "Unificar en un único TXT v=spf1 con todos los servicios que envían correo.")
+            "Unificar en un único TXT v=spf1 con todos los servicios que envían correo.", "spf_varios")
     elif not spf:
         if mx:
             add("aviso", "No tiene registro SPF.",
                 f"Crear un TXT en {domain} con v=spf1, los servicios que envían su correo "
-                "(p. ej. include:spf.protection.outlook.com para Microsoft 365) y terminado en -all o ~all.")
+                "(p. ej. include:spf.protection.outlook.com para Microsoft 365) y terminado en -all o ~all.", "spf_falta")
         else:
             add("info", "No recibe correo (sin MX) ni tiene SPF.",
-                "Si el dominio no envía correo: publicar TXT v=spf1 -all y DMARC p=reject (protección total sin riesgo).")
+                "Si el dominio no envía correo: publicar TXT v=spf1 -all y DMARC p=reject (protección total sin riesgo).",
+                "sin_correo")
     else:
         toks = spf[0].lower().split()
         if "+all" in toks or "all" in toks:
-            add("critico", "SPF con +all: autoriza a todo Internet a enviar en su nombre.", "Cambiar +all por -all o ~all.")
+            add("critico", "SPF con +all: autoriza a todo Internet a enviar en su nombre.", "Cambiar +all por -all o ~all.", "spf_mas_all")
         elif "?all" in toks:
-            add("aviso", "SPF con ?all (neutral): no protege.", "Cambiar ?all por ~all o -all.")
-        lookups = sum(1 for tok in toks if tok.lstrip("+-~?").split(":")[0].split("=")[0]
-                      in ("include", "a", "mx", "ptr", "exists", "redirect"))
-        if lookups > 10:
-            add("critico", f"SPF con al menos {lookups} consultas DNS (el máximo es 10): SPF da error.",
-                "Quitar servicios que ya no se usan o aplanar el SPF.")
-
+            add("aviso", "SPF con ?all (neutral): no protege.", "Cambiar ?all por ~all o -all.", "spf_neutral")
+        n, voids, errs = spf_lookups(domain)
+        data["spf_consultas"] = n
+        if n > 10:
+            add("critico", f"El SPF necesita {n} consultas DNS contando los include anidados (el máximo es 10): "
+                           "SPF da error (permerror) y el correo legítimo puede fallar DMARC.",
+                "Quitar los include de servicios que ya no se usan o aplanar el SPF (sustituir include por las IP "
+                "del servicio, revisándolo cada mes).", "spf_10")
+        elif n >= 9:
+            add("aviso", f"El SPF usa {n} de las 10 consultas DNS permitidas: añadir un servicio más lo romperá.",
+                "Antes de añadir otro include, quitar los que no se usan o aplanar el SPF.", "spf_casi_10")
+        if voids > 2:
+            add("aviso", f"El SPF tiene {voids} consultas que no devuelven nada (el máximo es 2).",
+                "Quitar los include, a o mx que apuntan a nombres que ya no existen.", "spf_vacias")
+        for e in errs[:3]:
+            add("aviso", f"El SPF incluye algo que no se puede resolver: {e}.",
+                "Revisar ese include: si el servicio ya no se usa, quitarlo.", "spf_roto:" + e[:30])
     if mx or spf:
-        found = [sel for sel in COMMON_DKIM if any("p=" in r for r in (_txt(f"{sel}._domainkey.{domain}") or []))]
+        sels = list(dict.fromkeys(list(selectores or []) + COMMON_DKIM))
+        found, claves = [], {}
+        for sel in sels:
+            recs_k = [r for r in (_txt(f"{sel}._domainkey.{domain}") or []) if "p=" in r]
+            if recs_k:
+                found.append(sel)
+                bits = dkim_bits(recs_k[0])
+                claves[sel] = bits
+                if bits == 0:
+                    add("info", f"El selector DKIM «{sel}» está revocado (clave vacía).",
+                        "Si ese servicio ya no envía correo, no hace falta hacer nada; si envía, publicar su clave.",
+                        "dkim_revocado:" + sel)
+                elif bits and bits < 1024:
+                    add("critico", f"La clave DKIM del selector «{sel}» es de {bits} bits: se puede romper.",
+                        "Generar una clave nueva de 2048 bits en el servicio que firma y publicarla.", "dkim_debil:" + sel)
+                elif bits and bits < 2048:
+                    add("info", f"La clave DKIM del selector «{sel}» es de {bits} bits; lo recomendado hoy es 2048.",
+                        "En la próxima rotación de claves, generarla de 2048 bits (en Microsoft 365: "
+                        "Defender > Políticas > DKIM > Rotar claves).", "dkim_1024:" + sel)
         data["dkim_selectores"] = found
+        data["dkim_bits"] = claves
+        faltan = [sel for sel in (selectores or []) if sel not in found]
+        for sel in faltan[:3]:
+            add("aviso", f"Los informes muestran correo firmado con el selector DKIM «{sel}», pero no está publicado.",
+                f"Publicar el registro {sel}._domainkey.{domain} que indique el servicio que firma, "
+                "o desactivar DKIM con ese selector.", "dkim_no_publicado:" + sel)
         if not found:
             add("info", "No se ha encontrado DKIM en los selectores habituales (Microsoft 365, Google…).",
                 "Comprobar en el proveedor de correo que DKIM está activado y publicados sus registros "
-                "(en Microsoft 365: portal de Defender > Políticas > DKIM).")
+                "(en Microsoft 365: portal de Defender > Políticas > DKIM).", "dkim_falta")
     elif dm and parse_tags(dm[0]).get("p", "").lower() != "reject":
         add("info", "El dominio no envía correo y su política no es reject.",
-            "Subir directamente a p=reject: no hay correo legítimo que pueda bloquearse.")
+            "Subir directamente a p=reject: no hay correo legítimo que pueda bloquearse.", "sin_correo_reject")
+
+    if mx:
+        sts = [r for r in (_txt(f"_mta-sts.{domain}") or []) if r.lower().replace(" ", "").startswith("v=stsv1")]
+        rpt = [r for r in (_txt(f"_smtp._tls.{domain}") or []) if r.lower().replace(" ", "").startswith("v=tlsrptv1")]
+        data["mta_sts"] = sts
+        data["tls_rpt"] = rpt
+        if sts:
+            modo, err = mta_sts_policy(domain)
+            data["mta_sts_modo"] = modo
+            if err:
+                add("aviso", f"Tiene MTA-STS anunciado, pero la política no se puede leer ({err}).",
+                    f"Comprobar que https://mta-sts.{domain}/.well-known/mta-sts.txt responde con un certificado "
+                    "válido; si no, quitar el registro _mta-sts.", "mta_sts_rota")
+            elif modo == "testing":
+                add("info", "MTA-STS en modo testing: se vigila pero no obliga a cifrar.",
+                    "Cuando los informes TLS no muestren fallos, pasar la política a mode: enforce.", "mta_sts_testing")
+        else:
+            add("info", "No tiene MTA-STS: el correo que recibe puede viajar sin cifrar si alguien lo fuerza.",
+                "Opcional pero recomendado: publicar la política MTA-STS (mode: testing) y el registro _mta-sts.",
+                "mta_sts_falta")
+        if not rpt:
+            add("info", "No pide informes TLS (TLS-RPT): no sabremos si falla la entrega cifrada.",
+                f"Crear un TXT en _smtp._tls.{domain} con v=TLSRPTv1; rua=mailto:<dirección de informes>.",
+                "tls_rpt_falta")
 
     level = max((i["nivel"] for i in issues), key=lambda x: LEVELS[x], default="ok")
     top = next((i["que"] for i in sorted(issues, key=lambda i: -LEVELS[i["nivel"]])), "Correcto")

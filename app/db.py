@@ -35,8 +35,15 @@ DEFAULTS = {
     # ConnectWise PSA
     "cw_site": "", "cw_company": "", "cw_public_key": "", "cw_private_key": "", "cw_client_id": "",
     "cw_codebase": "", "cw_agreement_type_ids": "", "cw_auto_sync": "1",
+    # Avisos y tickets
+    "alert_ticket_mode": "supervisado", "alert_min_level": "aviso",
+    "cw_ticket_board_id": "", "cw_ticket_type_id": "", "cw_ticket_subtype_id": "", "cw_ticket_status_id": "",
+    "cw_ticket_priority_critico": "", "cw_ticket_priority_aviso": "",
+    "cw_write_public_key": "", "cw_write_private_key": "",
+    "sender_min_msgs": "5", "fail_spike_min": "50", "fail_spike_pct": "10",
 }
-SECRETS = {"imap_password", "graph_client_secret", "gmail_credentials", "cw_public_key", "cw_private_key"}
+SECRETS = {"imap_password", "graph_client_secret", "gmail_credentials", "cw_public_key", "cw_private_key",
+           "cw_write_public_key", "cw_write_private_key"}
 
 
 def connect():
@@ -86,6 +93,18 @@ CREATE TABLE IF NOT EXISTS msp_run (
     id bigserial PRIMARY KEY, kind text NOT NULL, started_at timestamptz NOT NULL DEFAULT now(),
     finished_at timestamptz, ok boolean, detail text);
 CREATE INDEX IF NOT EXISTS idx_msp_run_kind ON msp_run(kind, started_at DESC);
+CREATE TABLE IF NOT EXISTS msp_sender (
+    client_id integer NOT NULL REFERENCES msp_client(id) ON DELETE CASCADE, sender text NOT NULL,
+    authorized boolean, decided_by text, decided_at timestamptz, first_seen timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (client_id, sender));
+CREATE TABLE IF NOT EXISTS msp_alert (
+    id bigserial PRIMARY KEY, fingerprint text UNIQUE NOT NULL, kind text NOT NULL,
+    client_id integer NOT NULL REFERENCES msp_client(id) ON DELETE CASCADE, domain text, level text NOT NULL,
+    que text NOT NULL, como text, baseline boolean NOT NULL DEFAULT false,
+    state text NOT NULL DEFAULT 'abierto' CHECK (state IN ('abierto','resuelto','descartado')),
+    first_seen timestamptz NOT NULL DEFAULT now(), last_seen timestamptz NOT NULL DEFAULT now(),
+    resolved_at timestamptz, ticket_id integer, ticket_state text, ticket_detail text);
+CREATE INDEX IF NOT EXISTS idx_msp_alert_state ON msp_alert(state, client_id);
 CREATE TABLE IF NOT EXISTS msp_audit (
     id bigserial PRIMARY KEY, at timestamptz NOT NULL DEFAULT now(), username text,
     action text NOT NULL, detail text);

@@ -8,7 +8,7 @@ from datetime import timedelta
 
 from psycopg.types.json import Jsonb
 
-from . import db, dnscheck, mailbox
+from . import alerts, db, dnscheck, mailbox
 from .cw import CW, CWError, FREEMAIL, domain_from_website
 
 log = logging.getLogger("worker")
@@ -38,6 +38,7 @@ def run_ingest():
     db.finish_run(rid, ok, (f"{new} informes nuevos. " if ok else "Error. ") + detail)
     if ok and new > 0:  # puede quedar más correo pendiente: otra vuelta en el siguiente ciclo
         db.set_internal("pedido_ingesta", "1")
+        db.set_internal("pedido_avisos", "1")
     return ok
 
 
@@ -102,12 +103,30 @@ def check_dns(domains=None):
         domains = [r["domain"] for r in db.q("SELECT domain FROM msp_domain WHERE status='confirmado' ORDER BY domain")]
     counts = collections.Counter()
     for d in domains:
-        level, summary, data = dnscheck.check(d, s.get("rua_address", ""))
+        prev = db.q1("SELECT data FROM msp_domain_dns WHERE domain=%s", (d,))
+        sels = [r["selector"] for r in db.q("""
+            SELECT DISTINCT k.selector FROM dmarc_aggregate_record_dkim k
+            JOIN dmarc_aggregate_record r ON r.id=k.record_id JOIN dmarc_aggregate_report rep ON rep.id=r.report_id
+            WHERE lower(k.domain)=%s AND lower(rep.domain)=%s AND k.selector IS NOT NULL AND k.selector <> ''
+              AND k.selector <> 'none' AND rep.begin_date > now() - interval '30 days'""", (d, d))]
+        level, summary, data = dnscheck.check(d, s.get("rua_address", ""), sels)
         counts[level] += 1
         db.q("""INSERT INTO msp_domain_dns (domain, checked_at, level, summary, data) VALUES (%s, now(), %s, %s, %s)
                 ON CONFLICT (domain) DO UPDATE SET checked_at=now(), level=EXCLUDED.level, summary=EXCLUDED.summary,
                 data=EXCLUDED.data""", (d, level, summary, Jsonb(data)))
-    return f"{len(domains)} dominios comprobados: " + ", ".join(f"{k} {v}" for k, v in counts.most_common())
+        try:
+            alerts.from_dns(d, prev["data"] if prev else None, data)
+        except Exception:
+            log.exception("Avisos DNS de %s", d)
+    extra = alerts.auto_tickets()
+    return f"{len(domains)} dominios comprobados: " + ", ".join(f"{k} {v}" for k, v in counts.most_common()) + \
+        (" " + extra if extra else "")
+
+
+def check_reports():
+    msg = alerts.from_reports()
+    extra = alerts.auto_tickets()
+    return msg + (" " + extra if extra else "")
 
 
 def _job(kind, fn):
@@ -148,6 +167,10 @@ def main():
                 _job("connectwise", sync_clients)
             if db.pop_request("dns") or due("dns", 24 * 60):
                 _job("dns", check_dns)
+            if db.pop_request("avisos_ya") or due("avisos", 6 * 60) or \
+                    (db.get_internal("pedido_avisos") and due("avisos", 30)):
+                db.pop_request("avisos")
+                _job("avisos", check_reports)
         except Exception:
             log.exception("Error en el ciclo")
         time.sleep(30)

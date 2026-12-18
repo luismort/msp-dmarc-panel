@@ -75,6 +75,22 @@ class CW:
             raise CWError(f"ConnectWise respondió {r.status_code}: {msg}")
         return r.json()
 
+    def post(self, path, body):
+        try:
+            r = self.s.post(self.base + path, json=body, timeout=40)
+        except requests.RequestException as e:
+            raise CWError(f"No se puede conectar con ConnectWise ({e.__class__.__name__}).") from e
+        if r.status_code >= 400:
+            msg = r.text[:300]
+            try:
+                j = r.json()
+                msg = j.get("message", msg) + "".join(f" {x.get('field', '')}: {x.get('message', '')}"
+                                                      for x in (j.get("errors") or []))
+            except ValueError:
+                pass
+            raise CWError(f"ConnectWise respondió {r.status_code}: {msg}")
+        return r.json()
+
     def get_all(self, path, **params):
         out, page = [], 1
         while True:

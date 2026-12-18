@@ -14,7 +14,7 @@ from jinja2 import DictLoader, Environment, select_autoescape
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.sessions import SessionMiddleware
 
-from . import db, mailbox, worker
+from . import alerts, db, mailbox, worker
 from .cw import CW, CWError
 from .templates import TEMPLATES
 
@@ -132,7 +132,10 @@ def go(url):
 def render(request, name, **ctx):
     s = ctx.pop("s", None) or db.get_settings()
     fl = request.session.pop("flash", [])
-    return HTMLResponse(env.get_template(name).render(user=user_of(request), msp_name=s["msp_name"],
+    user = user_of(request)
+    n_avisos = (safe_q("SELECT count(*) AS n FROM msp_alert a JOIN msp_client c ON c.id=a.client_id "
+                       "WHERE a.state='abierto' AND NOT a.baseline AND c.active") or [{"n": 0}])[0]["n"] if user else 0
+    return HTMLResponse(env.get_template(name).render(user=user, msp_name=s["msp_name"], n_avisos=n_avisos,
                                                       flashes=fl, s=s, **ctx))
 
 
@@ -235,8 +238,8 @@ def estado(request: Request):
 def accion(request: Request, kind: str):
     if not (user := user_of(request)):
         return go("/login")
-    if kind in ("ingesta", "dns", "connectwise"):
-        db.request_job(kind, user)
+    if kind in ("ingesta", "dns", "connectwise", "avisos"):
+        db.request_job("avisos_ya" if kind == "avisos" else kind, user)
         flash(request, "ok", "Tarea en cola: el proceso en segundo plano la empezará en menos de un minuto. "
                              "Recarga la página para ver el resultado.")
     return go(request.headers.get("referer") or "/")
@@ -294,15 +297,26 @@ def cliente(request: Request, cid: int):
     doms = db.q("""SELECT d.*, dd.level, dd.summary, dd.data, dd.checked_at FROM msp_domain d
                    LEFT JOIN msp_domain_dns dd ON dd.domain=d.domain WHERE d.client_id=%s
                    ORDER BY CASE d.status WHEN 'confirmado' THEN 0 WHEN 'pendiente' THEN 1 ELSE 2 END, d.domain""", (cid,))
-    fuentes = safe_q("""
-        SELECT coalesce(r.source_name, r.source_base_domain, host(r.source_ip_address)) AS fuente,
-               lower(rep.domain) AS dominio, sum(r.message_count) AS mensajes,
-               sum(r.message_count) FILTER (WHERE r.dmarc_passed) AS pasan
+    fuentes = safe_q(f"""
+        SELECT {alerts.SENDER_SQL} AS fuente, string_agg(DISTINCT lower(rep.domain), ', ') AS dominio,
+               sum(r.message_count) AS mensajes, sum(r.message_count) FILTER (WHERE r.dmarc_passed) AS pasan,
+               sum(r.message_count) FILTER (WHERE r.spf_aligned) AS spf,
+               sum(r.message_count) FILTER (WHERE r.dkim_aligned) AS dkim,
+               max(r.source_type) AS tipo, s.authorized, s.decided_by
         FROM dmarc_aggregate_record r JOIN dmarc_aggregate_report rep ON rep.id=r.report_id
         JOIN msp_domain d ON d.domain=lower(rep.domain) AND d.status='confirmado' AND d.client_id=%s
+        LEFT JOIN msp_sender s ON s.client_id=d.client_id AND s.sender={alerts.SENDER_SQL}
         WHERE rep.begin_date > now() - interval '30 days'
-        GROUP BY 1, 2 ORDER BY 3 DESC LIMIT 25""", (cid,))
-    return render(request, "cliente.html", c=c, doms=doms, fuentes=fuentes, nav="clientes")
+        GROUP BY 1, s.authorized, s.decided_by ORDER BY 3 DESC LIMIT 40""", (cid,))
+    for d in doms:
+        if d["status"] == "confirmado":
+            pol = ((d["data"] or {}).get("dmarc_tags") or {}).get("p", "")
+            try:
+                d["semaforo"] = alerts.readiness(d["domain"], pol, cid)
+            except psycopg.Error:
+                d["semaforo"] = None
+    avisos = db.q("SELECT * FROM msp_alert WHERE client_id=%s AND state='abierto' ORDER BY baseline, id DESC", (cid,))
+    return render(request, "cliente.html", c=c, doms=doms, fuentes=fuentes, avisos=avisos, nav="clientes")
 
 
 @app.post("/clientes/{cid}/dominio")
@@ -359,6 +373,68 @@ def cliente_ignorar(request: Request, cid: int):
     if r:
         db.audit(user, "clientes", f"{r['name']}: {'ignorado' if r['ignored'] else 'vuelve a incluirse'}")
     return go(f"/clientes/{cid}")
+
+
+@app.post("/clientes/{cid}/remitente")
+async def cliente_remitente(request: Request, cid: int):
+    if not (user := user_of(request)):
+        return go("/login")
+    f = await request.form()
+    sender, val = (f.get("sender") or "").strip()[:200], f.get("autorizado", "")
+    auth = {"si": True, "no": False}.get(val)
+    if sender:
+        db.q("""INSERT INTO msp_sender (client_id, sender, authorized, decided_by, decided_at)
+                VALUES (%s, %s, %s, %s, now())
+                ON CONFLICT (client_id, sender) DO UPDATE SET authorized=EXCLUDED.authorized,
+                decided_by=EXCLUDED.decided_by, decided_at=now()""", (cid, sender, auth, user))
+        if auth is not None:
+            alerts.resolve_sender_alert(cid, sender)
+        db.audit(user, "remitentes", f"Cliente {cid}: «{sender}» -> "
+                 + {True: "autorizado", False: "no autorizado", None: "sin clasificar"}[auth])
+    return go(f"/clientes/{cid}#remitentes")
+
+
+# ---------- avisos ----------
+@app.get("/avisos")
+def avisos(request: Request):
+    if not user_of(request):
+        return go("/login")
+    s = db.get_settings()
+    ver = request.query_params.get("ver", "abiertos")
+    cond = {"abiertos": "a.state='abierto' AND NOT a.baseline", "partida": "a.state='abierto' AND a.baseline",
+            "cerrados": "a.state<>'abierto' AND coalesce(a.resolved_at, a.last_seen) > now() - interval '30 days'"}
+    rows = safe_q(f"""SELECT a.*, c.name AS cliente, c.cw_company_id FROM msp_alert a JOIN msp_client c ON c.id=a.client_id
+                      WHERE c.active AND {cond.get(ver, cond['abiertos'])}
+                      ORDER BY CASE a.level WHEN 'critico' THEN 0 ELSE 1 END, a.last_seen DESC LIMIT 500""")
+    for a in rows:
+        a["candidato"] = alerts.ticket_candidate(a, s)
+    cuenta = (safe_q("""SELECT count(*) FILTER (WHERE state='abierto' AND NOT baseline) AS abiertos,
+                               count(*) FILTER (WHERE state='abierto' AND baseline) AS partida
+                        FROM msp_alert a JOIN msp_client c ON c.id=a.client_id WHERE c.active""") or [{}])[0]
+    return render(request, "avisos.html", s=s, rows=rows, ver=ver, cuenta=cuenta, listo=alerts.ticket_ready(s),
+                  run=db.last_run("avisos"), nav="avisos")
+
+
+@app.post("/avisos/{aid}/{op}")
+def aviso_op(request: Request, aid: int, op: str):
+    if not (user := user_of(request)):
+        return go("/login")
+    if op == "ticket":
+        if db.get_settings().get("alert_ticket_mode") == "apagado":
+            flash(request, "error", "Los tickets están apagados en Ajustes > Avisos y tickets.")
+        else:
+            try:
+                tid = alerts.create_ticket(aid, user)
+                flash(request, "ok", f"Ticket #{tid} abierto en ConnectWise.")
+            except CWError as e:
+                flash(request, "error", f"No se pudo abrir el ticket: {e}")
+    elif op in ("descartar", "reabrir"):
+        st = "descartado" if op == "descartar" else "abierto"
+        r = db.q1("UPDATE msp_alert SET state=%s, resolved_at=CASE WHEN %s='abierto' THEN NULL ELSE now() END "
+                  "WHERE id=%s RETURNING domain", (st, st, aid))
+        if r:
+            db.audit(user, "avisos", f"Aviso #{aid} ({r['domain']}): {st}")
+    return go(request.headers.get("referer") or "/avisos")
 
 
 # ---------- dominios sin cliente ----------
@@ -544,6 +620,36 @@ async def ajustes_usuarios_post(request: Request, op: str):
             db.audit(user, "usuarios", f"Baja de {r['username']}")
             flash(request, "ok", f"Usuario {r['username']} eliminado.")
     return go("/ajustes/usuarios")
+
+
+@app.get("/ajustes/avisos")
+def ajustes_avisos(request: Request):
+    if not user_of(request):
+        return go("/login")
+    return render(request, "ajustes_avisos.html", nav="ajustes")
+
+
+@app.post("/ajustes/avisos")
+async def ajustes_avisos_post(request: Request):
+    if not (user := user_of(request)):
+        return go("/login")
+    f = await request.form()
+    keys = ("alert_ticket_mode", "alert_min_level", "cw_ticket_board_id", "cw_ticket_type_id", "cw_ticket_subtype_id",
+            "cw_ticket_status_id", "cw_ticket_priority_critico", "cw_ticket_priority_aviso", "cw_write_public_key",
+            "cw_write_private_key", "sender_min_msgs", "fail_spike_min", "fail_spike_pct")
+    vals = {k: (f.get(k) or "").strip() for k in keys}
+    if vals["alert_ticket_mode"] not in ("apagado", "supervisado", "automatico"):
+        vals["alert_ticket_mode"] = "supervisado"
+    if vals["alert_min_level"] not in ("aviso", "critico"):
+        vals["alert_min_level"] = "aviso"
+    for k in keys:
+        if k.startswith("cw_ticket_") or k in ("sender_min_msgs", "fail_spike_min", "fail_spike_pct"):
+            if vals[k] and not vals[k].replace(".", "", 1).isdigit():
+                flash(request, "error", f"El campo {k} tiene que ser un número.")
+                return go("/ajustes/avisos")
+    ch = db.save_settings(vals, user)
+    flash(request, "ok", "Guardado." if ch else "No había cambios.")
+    return go("/ajustes/avisos")
 
 
 # ---------- registro ----------

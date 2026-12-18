@@ -47,6 +47,7 @@ code{background:#eef1f5;padding:1px 5px;border-radius:4px;font-size:12px}
 {% if user %}<header><div class="brand">{{ msp_name }} · DMARC</div><nav>
 <a href="/" class="{{ 'on' if nav=='estado' }}">Estado</a>
 <a href="/clientes" class="{{ 'on' if nav=='clientes' }}">Clientes</a>
+<a href="/avisos" class="{{ 'on' if nav=='avisos' }}">Avisos{% if n_avisos %} <span class="tag lv-critico" style="margin:0">{{ n_avisos }}</span>{% endif %}</a>
 <a href="/desconocidos" class="{{ 'on' if nav=='desconocidos' }}">Dominios sin cliente</a>
 <a href="/ajustes/general" class="{{ 'on' if nav=='ajustes' }}">Ajustes</a>
 <a href="/registro" class="{{ 'on' if nav=='registro' }}">Registro</a>
@@ -67,6 +68,7 @@ AJ_NAV = r"""<div class="row" style="margin-bottom:14px">
 <a class="btn {{ '' if sub=='general' else 'sec' }}" href="/ajustes/general">General</a>
 <a class="btn {{ '' if sub=='buzon' else 'sec' }}" href="/ajustes/buzon">Buzón de informes</a>
 <a class="btn {{ '' if sub=='cw' else 'sec' }}" href="/ajustes/connectwise">ConnectWise</a>
+<a class="btn {{ '' if sub=='avisos' else 'sec' }}" href="/ajustes/avisos">Avisos y tickets</a>
 <a class="btn {{ '' if sub=='usuarios' else 'sec' }}" href="/ajustes/usuarios">Usuarios</a></div>"""
 
 ESTADO = r"""{% extends "base.html" %}{% block title %}Estado{% endblock %}{% block body %}
@@ -82,11 +84,12 @@ ESTADO = r"""{% extends "base.html" %}{% block title %}Estado{% endblock %}{% bl
 <div class="kpi"><span>Dominios críticos</span><b style="color:var(--crit)">{{ st.criticos }}</b></div>
 <div class="kpi"><span>Dominios con aviso</span><b style="color:var(--warn)">{{ st.avisos }}</b></div>
 <div class="kpi"><span>Informes recibidos</span><b>{{ rep.n|miles }}</b></div>
+<div class="kpi"><span>Avisos abiertos</span><b><a href="/avisos">{{ n_avisos }}</a></b></div>
 <div class="kpi"><span>Dominios sin cliente</span><b><a href="/desconocidos">{{ desconocidos }}</a></b></div>
 </div>
 <div class="card"><h2>Procesos</h2><table>
 <tr><th>Proceso</th><th>Última ejecución</th><th>Resultado</th><th></th></tr>
-{% for k, t in [('ingesta','Lectura del buzón de informes'),('connectwise','Importación de clientes de ConnectWise'),('dns','Comprobación DNS de los dominios')] %}
+{% for k, t in [('ingesta','Lectura del buzón de informes'),('connectwise','Importación de clientes de ConnectWise'),('dns','Comprobación DNS de los dominios'),('avisos','Avisos por informes (remitentes nuevos, fallos)')] %}
 {% set r = runs[k] %}<tr><td>{{ t }}</td><td>{{ r.started_at|fecha if r else '—' }}</td>
 <td>{% if not r %}<span class="muted">Nunca</span>{% elif r.ok is none %}<span class="tag">En curso…</span>{% elif r.ok %}<span class="tag lv-ok">Correcto</span>{% else %}<span class="tag lv-critico">Error</span>{% endif %}
 <div class="small muted" style="white-space:pre-wrap;max-width:620px">{{ (r.detail or '')[:400] if r }}</div></td>
@@ -130,6 +133,7 @@ CLIENTE = r"""{% extends "base.html" %}{% block title %}{{ c.name }}{% endblock 
 <td>{% if d.status=='confirmado' and d.level %}<span class="tag lv-{{ d.level }}">{{ LEVEL_LABEL[d.level] }}</span> <span class="small muted">{{ d.checked_at|fecha }}</span>
 {% for i in d.data.issues %}<div class="issue {{ i.nivel }}">{{ i.que }}<div class="como">Cómo arreglarlo: {{ i.como }}</div></div>{% endfor %}
 {% if d.data.dmarc %}<div class="small muted">DMARC actual: <code>{{ d.data.dmarc[0] }}</code></div>{% endif %}
+{% if d.semaforo %}<div class="issue {{ d.semaforo[0] if d.semaforo[0] in ('critico','aviso') else 'info' }}" style="margin-top:8px"><b>¿Listo para subir de fase?</b> <span class="tag lv-{{ d.semaforo[0] }}">{{ {'ok':'Sí','critico':'No','aviso':'Falta clasificar','sin-datos':'Faltan datos'}[d.semaforo[0]] }}</span><div class="como">{{ d.semaforo[1] }}</div></div>{% endif %}
 {% elif d.status=='confirmado' %}<span class="muted small">Sin comprobar todavía</span>{% endif %}</td>
 <td style="white-space:nowrap">{% for st, t in [('confirmado','Vigilar'),('descartado','Descartar')] if st != d.status %}
 <form class="inline" method="post" action="/dominios/estado"><input type="hidden" name="domain" value="{{ d.domain }}"><input type="hidden" name="status" value="{{ st }}"><button class="mini {{ '' if st=='confirmado' else 'sec' }}">{{ t }}</button></form>{% endfor %}</td></tr>
@@ -137,10 +141,23 @@ CLIENTE = r"""{% extends "base.html" %}{% block title %}{{ c.name }}{% endblock 
 <form method="post" action="/clientes/{{ c.id }}/dominio" class="row" style="margin-top:12px">
 <input type="text" name="domain" placeholder="otrodominio.es" required style="max-width:300px"><button class="sec">Añadir dominio</button></form>
 <p class="help">«Por revisar» = propuesto automáticamente desde ConnectWise (web de la ficha o correo de los contactos). Confírmalo con «Vigilar» o «Descartar».</p></div>
-<div class="card"><h2>Quién envía correo en su nombre (30 días)</h2>{% if fuentes %}<table>
-<tr><th>Servicio / origen</th><th>Dominio</th><th>Mensajes</th><th>Pasan DMARC</th></tr>
-{% for f in fuentes %}<tr><td>{{ f.fuente or '¿desconocido?' }}</td><td>{{ f.dominio }}</td><td>{{ f.mensajes|miles }}</td>
-<td>{{ ((f.pasan or 0) * 100 / f.mensajes)|round(1) if f.mensajes else '—' }} %</td></tr>{% endfor %}</table>
+{% if avisos %}<div class="card"><h2>Avisos abiertos</h2><table><tr><th>Nivel</th><th>Dominio</th><th>Qué pasa</th><th>Ticket</th><th></th></tr>
+{% for a in avisos %}<tr><td><span class="tag lv-{{ a.level }}">{{ LEVEL_LABEL[a.level] }}</span>{% if a.baseline %}<div class="small muted">de partida</div>{% endif %}</td>
+<td>{{ a.domain }}</td><td>{{ a.que }}<div class="como small muted">Cómo: {{ a.como }}</div></td>
+<td>{% if a.ticket_id %}#{{ a.ticket_id }}{% elif a.ticket_state=='error' %}<span class="tag lv-critico">error</span>{% else %}—{% endif %}</td>
+<td style="white-space:nowrap">{% if not a.ticket_id and s.alert_ticket_mode != 'apagado' and c.cw_company_id %}<form class="inline" method="post" action="/avisos/{{ a.id }}/ticket"><button class="mini">Crear ticket</button></form>{% endif %}
+<form class="inline" method="post" action="/avisos/{{ a.id }}/descartar"><button class="mini sec">Descartar</button></form></td></tr>{% endfor %}</table></div>{% endif %}
+<div class="card" id="remitentes"><h2>Quién envía correo en su nombre (30 días)</h2>
+<p class="help">Marca cada remitente: <b>Autorizado</b> = servicio que usa el cliente (su correo, su CRM, su boletín…); <b>No autorizado</b> = nadie lo reconoce (suplantación). Con esto el panel sabe si el dominio está listo para subir de fase y no vuelve a avisar.</p>
+{% if fuentes %}<table>
+<tr><th>Remitente</th><th>Dominio</th><th>Mensajes</th><th>Pasan DMARC</th><th>SPF / DKIM alineados</th><th>Clasificación</th></tr>
+{% for f in fuentes %}<tr><td><b>{{ f.fuente or '¿desconocido?' }}</b>{% if f.tipo %}<div class="small muted">{{ f.tipo }}</div>{% endif %}</td><td class="small">{{ f.dominio }}</td><td>{{ f.mensajes|miles }}</td>
+<td>{{ ((f.pasan or 0) * 100 / f.mensajes)|round(1) if f.mensajes else '—' }} %</td>
+<td class="small">{{ ((f.spf or 0) * 100 / f.mensajes)|round(0)|int }} % / {{ ((f.dkim or 0) * 100 / f.mensajes)|round(0)|int }} %</td>
+<td style="white-space:nowrap">{% if f.authorized is sameas true %}<span class="tag lv-ok">Autorizado</span>{% elif f.authorized is sameas false %}<span class="tag lv-critico">No autorizado</span>{% else %}<span class="tag lv-aviso">Sin clasificar</span>{% endif %}
+{% for v, t in [('si','Autorizar'),('no','No autorizado'),('','Sin clasificar')] %}{% if (v=='si' and f.authorized is not sameas true) or (v=='no' and f.authorized is not sameas false) or (v=='' and f.authorized is not none) %}
+<form class="inline" method="post" action="/clientes/{{ c.id }}/remitente"><input type="hidden" name="sender" value="{{ f.fuente }}"><input type="hidden" name="autorizado" value="{{ v }}"><button class="mini sec">{{ t }}</button></form>{% endif %}{% endfor %}
+{% if f.decided_by %}<div class="small muted">por {{ f.decided_by }}</div>{% endif %}</td></tr>{% endfor %}</table>
 {% else %}<p class="muted">Aún no hay informes de sus dominios vigilados.</p>{% endif %}</div>
 {% endblock %}"""
 
@@ -234,9 +251,59 @@ REGISTRO = r"""{% extends "base.html" %}{% block title %}Registro{% endblock %}{
 <div class="card"><h2>Cambios y accesos</h2><table><tr><th>Fecha</th><th>Usuario</th><th>Qué</th><th>Detalle</th></tr>
 {% for a in audit %}<tr><td>{{ a.at|fecha }}</td><td>{{ a.username }}</td><td>{{ a.action }}</td><td class="small">{{ a.detail }}</td></tr>{% endfor %}</table></div>{% endblock %}"""
 
+AVISOS = r"""{% extends "base.html" %}{% block title %}Avisos{% endblock %}{% block body %}
+<div class="row"><h1>Avisos</h1><div class="right row">
+<form class="inline" method="post" action="/acciones/avisos"><button class="sec">Revisar informes ahora</button></form>
+<form class="inline" method="post" action="/acciones/dns"><button class="sec">Comprobar DNS ahora</button></form></div></div>
+<p class="muted">Lo que ha empeorado: problemas nuevos en el DNS, cambios en los registros, remitentes nuevos y picos de fallos.
+Tickets: <b>{{ {'apagado':'apagados','supervisado':'supervisados (pulsa «Crear ticket»)','automatico':'automáticos'}[s.alert_ticket_mode] }}</b>
+{% if not listo %} · <a href="/ajustes/avisos">faltan los datos del ticket</a>{% endif %}.</p>
+<div class="row" style="margin-bottom:14px">
+<a class="btn {{ '' if ver=='abiertos' else 'sec' }}" href="/avisos?ver=abiertos">Nuevos ({{ cuenta.abiertos or 0 }})</a>
+<a class="btn {{ '' if ver=='partida' else 'sec' }}" href="/avisos?ver=partida">Situación de partida ({{ cuenta.partida or 0 }})</a>
+<a class="btn {{ '' if ver=='cerrados' else 'sec' }}" href="/avisos?ver=cerrados">Cerrados (30 días)</a></div>
+{% if ver=='partida' %}<p class="help">Problemas que ya estaban la primera vez que se comprobó el dominio, o que describen su fase (p=none, MTA-STS…). No abren ticket solos: se resuelven con el plan de cada cliente.</p>{% endif %}
+<div class="card"><table><tr><th>Nivel</th><th>Cliente</th><th>Dominio</th><th>Qué pasa y cómo resolverlo</th><th>Visto</th><th>Ticket</th><th></th></tr>
+{% for a in rows %}<tr class="{{ 'off' if a.state!='abierto' }}"><td><span class="tag lv-{{ a.level }}">{{ LEVEL_LABEL[a.level] }}</span></td>
+<td><a href="/clientes/{{ a.client_id }}">{{ a.cliente }}</a></td><td>{{ a.domain }}</td>
+<td>{{ a.que }}<div class="como small muted">Cómo: {{ a.como }}</div></td>
+<td class="small">{{ a.first_seen|fecha }}{% if a.state!='abierto' %}<div class="muted">{{ a.state }} {{ a.resolved_at|fecha }}</div>{% endif %}</td>
+<td>{% if a.ticket_id %}<span class="tag lv-ok">#{{ a.ticket_id }}</span>{% elif a.ticket_state=='error' %}<span class="tag lv-critico" title="{{ a.ticket_detail }}">error</span><div class="small muted">{{ (a.ticket_detail or '')[:120] }}</div>{% elif a.candidato %}<span class="small muted">propuesto</span>{% else %}—{% endif %}</td>
+<td style="white-space:nowrap">{% if a.state=='abierto' %}{% if not a.ticket_id and s.alert_ticket_mode!='apagado' and a.cw_company_id and listo %}<form class="inline" method="post" action="/avisos/{{ a.id }}/ticket"><button class="mini {{ '' if a.candidato else 'sec' }}">Crear ticket</button></form>{% endif %}
+<form class="inline" method="post" action="/avisos/{{ a.id }}/descartar"><button class="mini sec">Descartar</button></form>
+{% elif a.state=='descartado' %}<form class="inline" method="post" action="/avisos/{{ a.id }}/reabrir"><button class="mini sec">Reabrir</button></form>{% endif %}</td></tr>
+{% else %}<tr><td colspan="7" class="muted">Nada por aquí.</td></tr>{% endfor %}</table></div>
+{% if run %}<p class="small muted">Última revisión de informes: {{ run.started_at|fecha }} — {{ run.detail }}</p>{% endif %}
+{% endblock %}"""
+
+AJ_AVISOS = r"""{% extends "base.html" %}{% block title %}Avisos y tickets{% endblock %}{% block body %}
+<h1>Ajustes</h1>{% set sub='avisos' %}""" + AJ_NAV + r"""
+<div class="card"><form method="post" action="/ajustes/avisos">
+<label>Tickets en ConnectWise</label><select name="alert_ticket_mode" style="max-width:420px">
+{% for k, t in [('apagado','Apagados: los avisos solo se ven en el panel'),('supervisado','Supervisados: el panel los propone y una persona pulsa «Crear ticket»'),('automatico','Automáticos: se abren solos')] %}<option value="{{ k }}" {{ 'selected' if s.alert_ticket_mode==k }}>{{ t }}</option>{% endfor %}</select>
+<label>Nivel mínimo para proponer ticket</label><select name="alert_min_level" style="max-width:260px">
+<option value="aviso" {{ 'selected' if s.alert_min_level=='aviso' }}>Aviso y crítico</option><option value="critico" {{ 'selected' if s.alert_min_level=='critico' }}>Solo crítico</option></select>
+<fieldset><legend>Datos del ticket (números de ConnectWise)</legend>
+<label>Tablero (board)</label><input type="text" name="cw_ticket_board_id" value="{{ s.cw_ticket_board_id }}" style="max-width:140px">
+<label>Estado inicial</label><input type="text" name="cw_ticket_status_id" value="{{ s.cw_ticket_status_id }}" style="max-width:140px">
+<label>Tipo</label><input type="text" name="cw_ticket_type_id" value="{{ s.cw_ticket_type_id }}" style="max-width:140px">
+<label>Subtipo</label><input type="text" name="cw_ticket_subtype_id" value="{{ s.cw_ticket_subtype_id }}" style="max-width:140px">
+<label>Prioridad para «crítico»</label><input type="text" name="cw_ticket_priority_critico" value="{{ s.cw_ticket_priority_critico }}" style="max-width:140px">
+<label>Prioridad para «aviso»</label><input type="text" name="cw_ticket_priority_aviso" value="{{ s.cw_ticket_priority_aviso }}" style="max-width:140px"></fieldset>
+<fieldset><legend>Claves de escritura (opcional)</legend>
+<div class="help">Si las claves de la pestaña ConnectWise son de solo lectura, pon aquí las de un miembro de API con permiso para crear tickets en ese tablero. Si se dejan vacías se usan las de la pestaña ConnectWise.</div>
+<label>Clave pública</label><input type="password" name="cw_write_public_key" autocomplete="new-password" placeholder="{{ '•••••••• guardada' if s.cw_write_public_key else '' }}">
+<label>Clave privada</label><input type="password" name="cw_write_private_key" autocomplete="new-password" placeholder="{{ '•••••••• guardada' if s.cw_write_private_key else '' }}"></fieldset>
+<fieldset><legend>Umbrales</legend>
+<label>Remitente nuevo: avisar a partir de (correos en 7 días)</label><input type="number" name="sender_min_msgs" value="{{ s.sender_min_msgs }}" style="max-width:120px">
+<label>Pico de fallos: mínimo de correos fallidos en 7 días</label><input type="number" name="fail_spike_min" value="{{ s.fail_spike_min }}" style="max-width:120px">
+<label>Pico de fallos: porcentaje mínimo</label><input type="text" name="fail_spike_pct" value="{{ s.fail_spike_pct }}" style="max-width:120px"></fieldset>
+<p><button>Guardar</button></p></form></div>{% endblock %}"""
+
+
 TEMPLATES = {
     "base.html": BASE, "login.html": LOGIN, "estado.html": ESTADO, "clientes.html": CLIENTES,
     "cliente.html": CLIENTE, "desconocidos.html": DESCONOCIDOS, "ajustes_general.html": AJ_GENERAL,
     "ajustes_buzon.html": AJ_BUZON, "ajustes_cw.html": AJ_CW, "ajustes_usuarios.html": AJ_USUARIOS,
-    "registro.html": REGISTRO,
+    "registro.html": REGISTRO, "avisos.html": AVISOS, "ajustes_avisos.html": AJ_AVISOS,
 }
