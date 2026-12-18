@@ -96,14 +96,21 @@ def mta_sts_policy(domain):
         return None, "el nombre mta-sts no existe"
     if not ips or not all(ipaddress.ip_address(ip.split("%")[0]).is_global for ip in ips):
         return None, "mta-sts apunta a una dirección no pública"
+    import time
     ctx = ssl.create_default_context()
+    deadline = time.monotonic() + 15  # tope total (conexión, saludo TLS y lectura), no por cada lectura
     try:
         with socket.create_connection((ips[0], 443), timeout=10) as raw, \
                 ctx.wrap_socket(raw, server_hostname=host) as tls:
+            tls.settimeout(max(0.1, deadline - time.monotonic()))
             tls.sendall(f"GET /.well-known/mta-sts.txt HTTP/1.0\r\nHost: {host}\r\nUser-Agent: dmarc-msp\r\n"
                         "Connection: close\r\n\r\n".encode())
             data = b""
             while len(data) < 65536:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return None, "tiempo agotado"
+                tls.settimeout(left)
                 chunk = tls.recv(8192)
                 if not chunk:
                     break
