@@ -30,7 +30,7 @@ def _upsert(fp, kind, client_id, domain, level, que, como, baseline):
         INSERT INTO msp_alert (fingerprint, kind, client_id, domain, level, que, como, baseline)
         VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
         ON CONFLICT (fingerprint) DO UPDATE SET last_seen=now(), level=EXCLUDED.level, que=EXCLUDED.que,
-            como=EXCLUDED.como,
+            como=EXCLUDED.como, client_id=EXCLUDED.client_id,
             state = CASE WHEN msp_alert.state='resuelto' THEN 'abierto' ELSE msp_alert.state END,
             baseline = CASE WHEN msp_alert.state='resuelto' THEN false ELSE msp_alert.baseline END,
             ticket_id = CASE WHEN msp_alert.state='resuelto' THEN NULL ELSE msp_alert.ticket_id END,
@@ -81,6 +81,8 @@ def from_reports():
     rows = db.q(f"""
         SELECT d.client_id, lower(rep.domain) AS domain, {SENDER_SQL} AS sender,
                sum(r.message_count) AS msgs, sum(r.message_count) FILTER (WHERE r.dmarc_passed) AS pass,
+               sum(r.message_count) FILTER (WHERE NOT coalesce(r.spf_aligned, false)
+                                             AND NOT coalesce(r.dkim_aligned, false)) AS sin_alinear,
                max(rep.policy) AS policy
         FROM dmarc_aggregate_record r JOIN dmarc_aggregate_report rep ON rep.id=r.report_id
         JOIN msp_domain d ON d.domain=lower(rep.domain) AND d.status='confirmado'
@@ -123,9 +125,10 @@ def from_reports():
         a = agg.setdefault((r["client_id"], r["domain"]), {"leg": 0, "leg_fail": 0, "malo": 0, "policy": r["policy"]})
         auth = known.get((r["client_id"], r["sender"]))
         fail = r["msgs"] - (r["pass"] or 0)
-        if auth is False:
-            a["malo"] += fail
-        else:
+        # El nombre del remitente sale del DNS inverso, que el atacante puede falsear: lo que no alinea ni SPF ni
+        # DKIM cuenta como posible suplantación aunque venga con la etiqueta de un remitente autorizado.
+        a["malo"] += (r["sin_alinear"] or 0) if auth is not False else fail
+        if auth is not False:
             a["leg"] += r["msgs"]
             a["leg_fail"] += fail
     semana = db.now().strftime("%G-%V")
@@ -138,11 +141,17 @@ def from_reports():
                     "Si el remitente no es del cliente, marcarlo «No autorizado».", False)
         if a["malo"] >= spike_min and (a["policy"] or "none") == "none":
             _upsert(_fp("suplantacion", dom, semana), "suplantacion", cid, dom, "aviso",
-                    f"{a['malo']} correos de remitentes no autorizados han suplantado {dom} en 7 días y la política "
-                    "p=none deja que lleguen al destinatario.",
+                    f"{a['malo']} correos sin SPF ni DKIM válidos (o de remitentes no autorizados) se han enviado "
+                    f"como {dom} en 7 días y la política p=none deja que lleguen al destinatario.",
                     "Proponer al cliente subir la política DMARC a quarantine (ver el semáforo de la ficha): "
                     "mientras sea p=none, estos correos llegan.", False)
     return f"{nuevos} remitentes nuevos con aviso."
+
+
+def close_domain(domain, keep_client=None):
+    """El dominio deja de vigilarse o cambia de cliente: sus avisos abiertos de otro cliente se cierran."""
+    db.q("""UPDATE msp_alert SET state='descartado', resolved_at=now()
+            WHERE domain=%s AND state='abierto' AND client_id IS DISTINCT FROM %s""", (domain, keep_client))
 
 
 def resolve_sender_alert(client_id, sender):
@@ -178,6 +187,9 @@ def create_ticket(alert_id, username):
         return a["ticket_id"]
     if not a["cw_company_id"]:
         raise CWError("Este cliente no viene de ConnectWise: no se puede abrir ticket.")
+    if not db.q1("SELECT 1 FROM msp_domain WHERE domain=%s AND client_id=%s AND status='confirmado'",
+                 (a["domain"], a["client_id"])):
+        raise CWError("El dominio ya no está vigilado para este cliente: no se abre ticket.")
     if not ticket_ready(s):
         raise CWError("Faltan datos del ticket en Ajustes > Avisos y tickets.")
 

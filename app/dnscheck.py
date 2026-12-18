@@ -35,24 +35,30 @@ def parse_tags(rec):
     return tags
 
 
+SPF_MAX_NAMES = 25    # tope de nombres visitados: un SPF malicioso no puede tenernos consultando sin fin
+SPF_MAX_TERMS = 50    # tope de términos leídos por registro
+
+
 def spf_lookups(domain, _seen=None, _depth=0):
     """Cuenta las consultas DNS del SPF siguiendo include y redirect (RFC 7208 §4.6.4).
     Devuelve (consultas, consultas vacías, nombres que no se pueden resolver)."""
     seen = _seen if _seen is not None else set()
-    if domain in seen or _depth > 10:
+    if domain in seen or _depth > 10 or len(seen) >= SPF_MAX_NAMES:
         return 0, 0, []
     seen.add(domain)
     recs = [r for r in (_txt(domain) or []) if r.lower().startswith("v=spf1")]
     if len(recs) != 1:
         return 0, 0, ([domain] if _depth else [])
     n, voids, errs = 0, 0, []
-    for tok in recs[0].split()[1:]:
+    for tok in recs[0].split()[1:SPF_MAX_TERMS + 1]:
         t = tok.lstrip("+-~?").lower()
         mech, _, arg = t.partition(":") if ":" in t else t.partition("=")
         mech = mech.split("/")[0]
         arg = arg.split("/")[0] if mech in ("a", "mx") else arg
         if mech in ("include", "redirect"):
             n += 1
+            if len(seen) >= SPF_MAX_NAMES:
+                continue
             sub_n, sub_v, sub_e = spf_lookups(arg, seen, _depth + 1)
             if sub_n == 0 and sub_e:
                 voids += 1
@@ -78,7 +84,16 @@ def dkim_bits(rec):
 
 def mta_sts_policy(domain):
     """(modo, error) de la política MTA-STS publicada por HTTPS."""
+    import ipaddress
+    import socket
     import requests
+    host = f"mta-sts.{domain}"
+    try:  # solo direcciones públicas: el panel está en la red interna y no debe poder consultar equipos internos
+        ips = {ai[4][0] for ai in socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)}
+    except OSError:
+        return None, "el nombre mta-sts no existe"
+    if not ips or not all(ipaddress.ip_address(ip.split("%")[0]).is_global for ip in ips):
+        return None, "mta-sts apunta a una dirección no pública"
     try:
         r = requests.get(f"https://mta-sts.{domain}/.well-known/mta-sts.txt", timeout=10, allow_redirects=False)
         if r.status_code != 200:

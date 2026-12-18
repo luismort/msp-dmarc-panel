@@ -349,6 +349,8 @@ async def dominio_estado(request: Request):
     if r and st in ("confirmado", "descartado", "pendiente"):
         db.q("UPDATE msp_domain SET status=%s, updated_at=now() WHERE domain=%s", (st, d))
         db.audit(user, "dominios", f"{d} → {st}")
+        if st != "confirmado":
+            alerts.close_domain(d)
         if st == "confirmado":
             worker.check_dns([d])
         return go(f"/clientes/{r['client_id']}")
@@ -464,6 +466,7 @@ async def desconocido_asignar(request: Request):
         db.q("""INSERT INTO msp_domain (domain, client_id, status, origin, evidence) VALUES (%s, %s, 'confirmado', 'informes', %s)
                 ON CONFLICT (domain) DO UPDATE SET client_id=EXCLUDED.client_id, status='confirmado', updated_at=now()""",
              (d, int(cid), f"asignado por {user} desde informes"))
+        alerts.close_domain(d, keep_client=int(cid))
         worker.check_dns([d])
         db.audit(user, "dominios", f"{d} asignado al cliente {cid}")
         flash(request, "ok", f"{d} asignado.")
@@ -562,6 +565,11 @@ async def ajustes_cw_post(request: Request):
             db.clear_secret("cw_public_key", user)
             db.clear_secret("cw_private_key", user)
             flash(request, "error", "Has cambiado el sitio o la empresa: vuelve a escribir las dos claves.")
+        # las claves de escritura (Avisos y tickets) eran para el destino anterior: siempre se borran
+        if s["cw_site"] and (s.get("cw_write_public_key") or s.get("cw_write_private_key")):
+            db.clear_secret("cw_write_public_key", user)
+            db.clear_secret("cw_write_private_key", user)
+            flash(request, "error", "Se han borrado las claves de escritura de Avisos y tickets: vuelve a escribirlas.")
     if f.get("tipos_mostrados"):
         vals["cw_agreement_type_ids"] = ",".join(sorted(f.getlist("tipo"), key=int))
     db.save_settings(vals, user)
