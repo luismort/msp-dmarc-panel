@@ -316,7 +316,8 @@ def cliente(request: Request, cid: int):
             except psycopg.Error:
                 d["semaforo"] = None
     avisos = db.q("SELECT * FROM msp_alert WHERE client_id=%s AND state='abierto' ORDER BY baseline, id DESC", (cid,))
-    return render(request, "cliente.html", c=c, doms=doms, fuentes=fuentes, avisos=avisos, nav="clientes")
+    return render(request, "cliente.html", c=c, doms=doms, fuentes=fuentes, avisos=avisos,
+                  listo=alerts.ticket_ready(db.get_settings()), nav="clientes")
 
 
 @app.post("/clientes/{cid}/dominio")

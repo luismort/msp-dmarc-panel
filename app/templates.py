@@ -145,7 +145,7 @@ CLIENTE = r"""{% extends "base.html" %}{% block title %}{{ c.name }}{% endblock 
 {% for a in avisos %}<tr><td><span class="tag lv-{{ a.level }}">{{ LEVEL_LABEL[a.level] }}</span>{% if a.baseline %}<div class="small muted">de partida</div>{% endif %}</td>
 <td>{{ a.domain }}</td><td>{{ a.que }}<div class="como small muted">Cómo: {{ a.como }}</div></td>
 <td>{% if a.ticket_id %}#{{ a.ticket_id }}{% elif a.ticket_state=='error' %}<span class="tag lv-critico">error</span>{% else %}—{% endif %}</td>
-<td style="white-space:nowrap">{% if not a.ticket_id and s.alert_ticket_mode != 'apagado' and c.cw_company_id %}<form class="inline" method="post" action="/avisos/{{ a.id }}/ticket"><button class="mini">Crear ticket</button></form>{% endif %}
+<td style="white-space:nowrap">{% if not a.ticket_id and s.alert_ticket_mode != 'apagado' and c.cw_company_id and listo %}<form class="inline" method="post" action="/avisos/{{ a.id }}/ticket"><button class="mini">Crear ticket</button></form>{% endif %}
 <form class="inline" method="post" action="/avisos/{{ a.id }}/descartar"><button class="mini sec">Descartar</button></form></td></tr>{% endfor %}</table></div>{% endif %}
 <div class="card" id="remitentes"><h2>Quién envía correo en su nombre (30 días)</h2>
 <p class="help">Marca cada remitente: <b>Autorizado</b> = servicio que usa el cliente (su correo, su CRM, su boletín…); <b>No autorizado</b> = nadie lo reconoce (suplantación). Con esto el panel sabe si el dominio está listo para subir de fase y no vuelve a avisar.</p>

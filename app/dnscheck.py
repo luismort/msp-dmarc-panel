@@ -133,14 +133,17 @@ def check(domain, rua_address="", selectores=None):
     def add(level, que, como, codigo=""):
         issues.append({"nivel": level, "que": que, "como": como, "codigo": codigo or que[:40]})
 
-    data = {"domain": domain}
+    data = {"domain": domain, "v": 2}
     recs = _txt(f"_dmarc.{domain}")
+    raiz = _txt(domain)
+    if recs is None or raiz is None:
+        data["incompleto"] = True  # fallo puntual del DNS: esta vuelta no genera ni resuelve avisos
     if recs is None:
         add("aviso", "No se pudo consultar el DNS del dominio (tiempo agotado).", "Se reintentará en la próxima comprobación.")
         recs = []
     dm = [r for r in recs if r.lower().replace(" ", "").startswith("v=dmarc1")]
     mx = _mx(domain)
-    spf = [r for r in (_txt(domain) or []) if r.lower().startswith("v=spf1")]
+    spf = [r for r in (raiz or []) if r.lower().startswith("v=spf1")]
     data.update({"dmarc": dm, "mx": mx, "spf": spf})
     sugerido = "v=DMARC1; p=none; rua=mailto:" + (rua_address or "<dirección de informes>")
 
