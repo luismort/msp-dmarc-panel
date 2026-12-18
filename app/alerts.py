@@ -197,7 +197,7 @@ def _cw_write(s):
 
 
 def _marca(alert_id):
-    return f"[DMARC #{alert_id}]"
+    return f"DMARC-AVISO-{int(alert_id)}"  # sin corchetes ni comodines: «contains» de ConnectWise es un LIKE
 
 
 def create_ticket(alert_id, username):
@@ -234,7 +234,10 @@ def _open(cw, s, a, alert_id, username):
     marca = _marca(alert_id)
     if a["ticket_state"] == "error":  # el intento anterior pudo crear el ticket aunque no llegara la respuesta
         # si no se puede comprobar, no se arriesga un duplicado: falla y se reintenta más tarde
-        prev = cw.get("/service/tickets", conditions=f"summary contains '{marca}'", fields="id", pageSize=1)
+        cond = (f"summary contains '{marca}' and company/id={int(a['cw_company_id'])}"
+                + (f" and board/id={int(s['cw_ticket_board_id'])}" if s.get("cw_ticket_board_id", "").isdigit() else ""))
+        prev = [t for t in cw.get("/service/tickets", conditions=cond, fields="id,summary", pageSize=25)
+                if (t.get("summary") or "").startswith(marca + " ")]  # marca exacta (la 2 no es la 23)
         if prev:
             db.q("UPDATE msp_alert SET ticket_id=%s, ticket_state='creado' WHERE id=%s", (prev[0]["id"], alert_id))
             db.audit(username, "avisos", f"Aviso #{alert_id}: ya existía el ticket #{prev[0]['id']}")
