@@ -150,7 +150,8 @@ def from_reports():
 
 def close_domain(domain, keep_client=None):
     """El dominio deja de vigilarse o cambia de cliente: sus avisos abiertos de otro cliente se cierran."""
-    db.q("""UPDATE msp_alert SET state='descartado', resolved_at=now()
+    # 'resuelto' (no 'descartado'): si el problema sigue con el cliente nuevo, la próxima comprobación lo reabre
+    db.q("""UPDATE msp_alert SET state='resuelto', resolved_at=now()
             WHERE domain=%s AND state='abierto' AND client_id IS DISTINCT FROM %s""", (domain, keep_client))
 
 

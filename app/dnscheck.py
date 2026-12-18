@@ -83,27 +83,40 @@ def dkim_bits(rec):
 
 
 def mta_sts_policy(domain):
-    """(modo, error) de la política MTA-STS publicada por HTTPS."""
+    """(modo, error) de la política MTA-STS publicada por HTTPS.
+    Se resuelve el nombre una vez, se exige dirección pública y se conecta a ESA dirección (con SNI y Host del
+    nombre), sin proxies ni redirecciones: el panel está en la red interna y no debe poder consultar equipos internos."""
     import ipaddress
     import socket
-    import requests
+    import ssl
     host = f"mta-sts.{domain}"
-    try:  # solo direcciones públicas: el panel está en la red interna y no debe poder consultar equipos internos
-        ips = {ai[4][0] for ai in socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)}
+    try:
+        ips = [ai[4][0] for ai in socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)]
     except OSError:
         return None, "el nombre mta-sts no existe"
     if not ips or not all(ipaddress.ip_address(ip.split("%")[0]).is_global for ip in ips):
         return None, "mta-sts apunta a una dirección no pública"
+    ctx = ssl.create_default_context()
     try:
-        r = requests.get(f"https://mta-sts.{domain}/.well-known/mta-sts.txt", timeout=10, allow_redirects=False)
-        if r.status_code != 200:
-            return None, f"responde {r.status_code}"
-        modo = next((l.split(":", 1)[1].strip().lower() for l in r.text.splitlines()
-                     if l.lower().startswith("mode:")), None)
-        return modo, (None if modo in ("enforce", "testing", "none") else "sin modo válido")
-    except requests.RequestException as e:
+        with socket.create_connection((ips[0], 443), timeout=10) as raw, \
+                ctx.wrap_socket(raw, server_hostname=host) as tls:
+            tls.sendall(f"GET /.well-known/mta-sts.txt HTTP/1.0\r\nHost: {host}\r\nUser-Agent: dmarc-msp\r\n"
+                        "Connection: close\r\n\r\n".encode())
+            data = b""
+            while len(data) < 65536:
+                chunk = tls.recv(8192)
+                if not chunk:
+                    break
+                data += chunk
+    except (OSError, ssl.SSLError) as e:
         return None, e.__class__.__name__
-
+    head, _, body = data.partition(b"\r\n\r\n")
+    status = head.split(b" ", 2)[1:2]
+    if status != [b"200"]:
+        return None, f"responde {(status or [b'?'])[0].decode(errors='replace')}"
+    modo = next((l.split(":", 1)[1].strip().lower() for l in body.decode("utf-8", "replace").splitlines()
+                 if l.lower().startswith("mode:")), None)
+    return modo, (None if modo in ("enforce", "testing", "none") else "sin modo válido")
 
 def check(domain, rua_address="", selectores=None):
     domain = domain.strip().lower().rstrip(".")
