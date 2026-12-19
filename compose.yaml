@@ -79,6 +79,8 @@ services:
       GF_USERS_ALLOW_SIGN_UP: "false"
       GF_AUTH_ANONYMOUS_ENABLED: "false"
       GF_ANALYTICS_REPORTING_ENABLED: "false"
+      # portada = tablero DMARC (si no, los usuarios nuevos ven la bienvenida vacía de Grafana)
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/dmarc-clientes.json
       # Entrar con Microsoft 365 en Grafana (opcional, misma aplicación de Entra ID): ver README
       GF_SERVER_ROOT_URL: ${GRAFANA_ROOT_URL:-}
       GF_AUTH_AZUREAD_ENABLED: ${GRAFANA_AZUREAD:-false}

@@ -4,7 +4,7 @@ import ipaddress
 import os
 import re
 import time
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlencode
 from zoneinfo import ZoneInfo
 
 import psycopg
@@ -26,6 +26,16 @@ DOMAIN_RE = re.compile(r"^[a-z0-9-]+(\.[a-z0-9-]+)+$")
 env = Environment(loader=DictLoader(TEMPLATES), autoescape=select_autoescape(["html"]))
 env.filters["fecha"] = lambda d: d.astimezone(TZ).strftime("%d-%m-%Y %H:%M") if d else "—"
 env.filters["dia"] = lambda d: d.astimezone(TZ).strftime("%d-%m-%Y") if d else "—"
+def _grafana(base, cliente=None):
+    """Enlace al tablero DMARC de Grafana (no a su portada), opcionalmente filtrado por cliente."""
+    base = (base or "").strip().rstrip("/")
+    if not base:
+        return ""
+    url = base if "/d/" in base else base + "/d/dmarc-clientes"
+    return url + ("&" if "?" in url else "?") + urlencode({"var-cliente": cliente}) if cliente else url
+
+
+env.filters["grafana"] = _grafana
 env.filters["miles"] = lambda n: f"{int(n or 0):,}".replace(",", ".")
 env.globals.update(LEVEL_LABEL=LEVEL_LABEL, PROTOCOLS=mailbox.PROTOCOLS)
 

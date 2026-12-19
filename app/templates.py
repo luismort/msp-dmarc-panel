@@ -51,7 +51,7 @@ code{background:#eef1f5;padding:1px 5px;border-radius:4px;font-size:12px}
 <a href="/desconocidos" class="{{ 'on' if nav=='desconocidos' }}">Dominios sin cliente</a>
 <a href="/ajustes/general" class="{{ 'on' if nav=='ajustes' }}">Ajustes</a>
 <a href="/registro" class="{{ 'on' if nav=='registro' }}">Registro</a>
-{% if s.grafana_url %}<a href="{{ s.grafana_url }}" target="_blank" rel="noopener">Gráficas ↗</a>{% endif %}
+{% if s.grafana_url %}<a href="{{ s.grafana_url|grafana }}" target="_blank" rel="noopener">Gráficas ↗</a>{% endif %}
 </nav><div class="me">{{ user }} · <a href="/logout">Salir</a></div></header>{% endif %}
 <main>{% for k, m in flashes %}<div class="flash {{ k }}">{{ m }}</div>{% endfor %}
 {% block body %}{% endblock %}</main></body></html>"""
@@ -124,6 +124,7 @@ CLIENTES = r"""{% extends "base.html" %}{% block title %}Clientes{% endblock %}{
 CLIENTE = r"""{% extends "base.html" %}{% block title %}{{ c.name }}{% endblock %}{% block body %}
 <p class="small"><a href="/clientes">← Clientes</a></p>
 <div class="row"><h1>{{ c.name }}</h1><div class="right row">
+{% if s.grafana_url %}<a class="btn sec" href="{{ s.grafana_url|grafana(c.name) }}" target="_blank" rel="noopener">Gráficas de este cliente ↗</a>{% endif %}
 <form class="inline" method="get" action="/clientes/{{ c.id }}/informe.pdf"><input type="month" name="mes" style="max-width:150px" title="Mes del informe (vacío = mes anterior)"> <button class="sec">Informe PDF del mes</button></form>
 <form class="inline" method="post" action="/clientes/{{ c.id }}/dns"><button class="sec">Comprobar DNS ahora</button></form>
 <form class="inline" method="post" action="/clientes/{{ c.id }}/ignorar"><button class="sec">{{ 'Volver a incluir' if c.ignored else 'Ignorar este cliente' }}</button></form></div></div>
@@ -183,7 +184,7 @@ AJ_GENERAL = r"""{% extends "base.html" %}{% block title %}Ajustes{% endblock %}
 <label>Dominios que nunca se proponen como dominio de cliente</label><input type="text" name="exclude_domains" value="{{ s.exclude_domains }}" placeholder="mimsp.es, mimsp.com">
 <div class="help">Separados por comas. Los correos gratuitos (gmail, hotmail…) ya se excluyen solos.</div>
 <label>Leer el buzón cada (minutos)</label><input type="number" min="5" name="ingest_interval_min" value="{{ s.ingest_interval_min }}" style="max-width:120px">
-<label>Dirección de las gráficas (Grafana)</label><input type="text" name="grafana_url" value="{{ s.grafana_url }}" placeholder="http://servidor:3000">
+<label>Dirección de las gráficas (Grafana)</label><input type="text" name="grafana_url" value="{{ s.grafana_url }}" placeholder="https://servidor:3443 (lleva al tablero DMARC)">
 <label style="font-weight:500"><input type="checkbox" name="cw_auto_sync" value="1" {{ 'checked' if s.cw_auto_sync=='1' }}> Actualizar los clientes desde ConnectWise automáticamente cada día</label>
 <p><button>Guardar</button></p></form></div>{% endblock %}"""
 
