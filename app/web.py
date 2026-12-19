@@ -218,19 +218,24 @@ def sso_callback(request: Request, code: str = "", state: str = "", error: str =
     try:
         if error:
             raise sso.SSOError("Microsoft no ha permitido la entrada (¿estás en el grupo autorizado?)")
-        user, nombre = sso.finish(request.cookies.get(sso.COOKIE), state, code)
+        oid, user, nombre = sso.finish(request.cookies.get(sso.COOKIE), state, code)
+        # se casa por el identificador de Entra (oid), nunca por el correo
+        u = db.q1("SELECT * FROM msp_user WHERE sso_oid=%s", (oid,))
+        if not u:
+            if db.q1("SELECT 1 FROM msp_user WHERE username=%s", (user,)):
+                # ya hay un usuario con ese nombre (local o de otra cuenta): no se enlaza solo
+                raise sso.SSOError(f"ya existe un usuario «{user}» en el panel; un administrador debe borrarlo antes")
+            # cuenta de Microsoft 365: sin contraseña local utilizable (el formato no es el de check_pw)
+            u = db.q1("INSERT INTO msp_user (username, pass_hash, sso_oid) VALUES (%s, %s, %s) "
+                      "ON CONFLICT DO NOTHING RETURNING *", (user, "sso$" + os.urandom(16).hex(), oid))
+            if not u:
+                raise sso.SSOError("no se pudo dar de alta la cuenta; vuelve a intentarlo")
     except sso.SSOError as e:
         db.audit("?", "acceso", f"Entrada con Microsoft 365 rechazada desde {ip}: {e}")
         flash(request, "error", f"No se pudo entrar con Microsoft 365: {e}.")
         resp = go("/login")
         resp.delete_cookie(sso.COOKIE, path="/auth")
         return resp
-    u = db.q1("SELECT * FROM msp_user WHERE username=%s", (user,))
-    if not u:
-        # cuenta de Microsoft 365: sin contraseña local utilizable (el formato no es el de check_pw)
-        db.q("INSERT INTO msp_user (username, pass_hash) VALUES (%s, %s) ON CONFLICT (username) DO NOTHING",
-             (user, "sso$" + os.urandom(16).hex()))
-        u = db.q1("SELECT * FROM msp_user WHERE username=%s", (user,))
     request.session.clear()
     request.session["user"] = u["username"]
     request.session["fp"] = _fp(u["pass_hash"])

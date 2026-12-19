@@ -108,6 +108,7 @@ CREATE TABLE IF NOT EXISTS msp_alert (
     resolved_at timestamptz, ticket_id integer, ticket_state text, ticket_detail text);
 CREATE INDEX IF NOT EXISTS idx_msp_alert_state ON msp_alert(state, client_id);
 ALTER TABLE msp_alert ADD COLUMN IF NOT EXISTS seen_count integer NOT NULL DEFAULT 1;
+ALTER TABLE msp_user ADD COLUMN IF NOT EXISTS sso_oid text UNIQUE;
 CREATE TABLE IF NOT EXISTS msp_audit (
     id bigserial PRIMARY KEY, at timestamptz NOT NULL DEFAULT now(), username text,
     action text NOT NULL, detail text);

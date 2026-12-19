@@ -63,7 +63,7 @@ def _claims(id_token):
 
 
 def finish(cookie_value, state, code):
-    """Canjea el código y devuelve el usuario (correo en minúsculas) y su nombre."""
+    """Canjea el código y devuelve el identificador de Entra (oid), el usuario (correo en minúsculas) y su nombre."""
     try:
         tx = _ser().loads(cookie_value or "", max_age=600)
     except BadSignature as e:
@@ -87,7 +87,13 @@ def finish(cookie_value, state, code):
             or not secrets.compare_digest(str(c.get("nonce", "")), tx["n"]) \
             or not (c.get("exp", 0) > now - 60 and c.get("nbf", 0) <= now + 300):
         raise SSOError("token no válido")
+    # invitados de otros inquilinos: fuera (su correo lo eligen ellos y podría parecerse al de alguien de casa)
+    if c.get("idp") and c["idp"] != f"https://sts.windows.net/{TENANT}/":
+        raise SSOError("solo se admiten cuentas de Libertia IT, no invitados")
+    oid = str(c.get("oid") or "").strip()
+    if not oid:
+        raise SSOError("la cuenta no tiene identificador")
     user = (c.get("preferred_username") or c.get("email") or "").strip().lower()
     if "@" not in user:
         raise SSOError("la cuenta no tiene correo")
-    return user, c.get("name") or user
+    return oid, user, c.get("name") or user
