@@ -68,7 +68,7 @@ def finish(cookie_value, state, code):
         tx = _ser().loads(cookie_value or "", max_age=600)
     except BadSignature as e:
         raise SSOError("la sesión de acceso ha caducado; vuelve a intentarlo") from e
-    if not state or not secrets.compare_digest(state, tx["s"]):
+    if not state or not secrets.compare_digest(state.encode("utf-8", "replace"), str(tx["s"]).encode()):
         raise SSOError("estado no válido")
     if not code:
         raise SSOError("Microsoft no ha devuelto código")
@@ -80,7 +80,10 @@ def finish(cookie_value, state, code):
         raise SSOError("no se pudo contactar con Microsoft") from e
     if r.status_code != 200:
         raise SSOError(f"Microsoft rechazó el canje ({r.status_code})")
-    c = _claims(r.json().get("id_token", ""))
+    try:
+        c = _claims(r.json().get("id_token", ""))
+    except ValueError as e:
+        raise SSOError("respuesta de Microsoft no válida") from e
     now = time.time()
     if c.get("aud") != CLIENT or c.get("tid") != TENANT \
             or c.get("iss") != f"https://login.microsoftonline.com/{TENANT}/v2.0" \
@@ -88,8 +91,11 @@ def finish(cookie_value, state, code):
             or not (c.get("exp", 0) > now - 60 and c.get("nbf", 0) <= now + 300):
         raise SSOError("token no válido")
     # invitados de otros inquilinos: fuera (su correo lo eligen ellos y podría parecerse al de alguien de casa)
-    if c.get("idp") and c["idp"] != f"https://sts.windows.net/{TENANT}/":
-        raise SSOError("solo se admiten cuentas de Libertia IT, no invitados")
+    # (en las cuentas propias «idp» no viene o es el propio inquilino; en invitados es su origen)
+    casa = {f"https://login.microsoftonline.com/{TENANT}/v2.0", f"https://sts.windows.net/{TENANT}/"}
+    upn = str(c.get("preferred_username") or "")
+    if (c.get("idp") and c["idp"] not in casa) or "#ext#" in upn.lower():
+        raise SSOError("solo se admiten cuentas de la propia organización, no invitados")
     oid = str(c.get("oid") or "").strip()
     if not oid:
         raise SSOError("la cuenta no tiene identificador")

@@ -237,15 +237,17 @@ AJ_CW = r"""{% extends "base.html" %}{% block title %}ConnectWise{% endblock %}{
 AJ_USUARIOS = r"""{% extends "base.html" %}{% block title %}Usuarios{% endblock %}{% block body %}
 <h1>Ajustes</h1>{% set sub='usuarios' %}""" + AJ_NAV + r"""
 <div class="card"><h2>Usuarios del panel</h2><table><tr><th>Usuario</th><th>Alta</th><th>Último acceso</th><th></th></tr>
-{% for u in users %}<tr><td>{{ u.username }}</td><td>{{ u.created_at|dia }}</td><td>{{ u.last_login|fecha }}</td>
-<td>{% if u.username != user %}<form class="inline" method="post" action="/ajustes/usuarios/borrar" onsubmit="return confirm('¿Eliminar {{ u.username }}?')"><input type="hidden" name="id" value="{{ u.id }}"><button class="mini danger">Eliminar</button></form>{% endif %}</td></tr>{% endfor %}</table></div>
+{% for u in users %}<tr><td>{{ u.username }}{% if u.sso %} <span class="tag lv-ok" style="margin:0">Microsoft 365</span>{% endif %}</td><td>{{ u.created_at|dia }}</td><td>{{ u.last_login|fecha }}</td>
+<td>{% if u.username != user and not me_sso %}<form class="inline" method="post" action="/ajustes/usuarios/borrar" onsubmit="return confirm('¿Eliminar {{ u.username }}?')"><input type="hidden" name="id" value="{{ u.id }}"><button class="mini danger">Eliminar</button></form>{% endif %}</td></tr>{% endfor %}</table></div>
+{% if me_sso %}<p class="help">Entras con Microsoft 365: quién puede entrar se decide en Entra ID (grupo asignado a la aplicación). Para quitar a alguien, sácalo del grupo y después elimínalo aquí con la cuenta local de administración (así se cierra su sesión abierta). Los usuarios locales solo los gestiona la cuenta local.</p>{% else %}
+<p class="help">Las cuentas marcadas «Microsoft 365» se crean solas al entrar. Para quitarle el acceso a alguien, sácalo del grupo en Entra ID y elimínalo aquí (se cierra su sesión abierta); si solo lo eliminas aquí, se vuelve a crear en su próxima entrada.</p>
 <div class="card"><h2>Nuevo usuario</h2><form method="post" action="/ajustes/usuarios/nuevo">
 <label>Usuario</label><input type="text" name="username" required><label>Contraseña (mínimo 12 caracteres)</label><input type="password" name="password" autocomplete="new-password" required>
 <p><button>Crear</button></p></form></div>
 <div class="card"><h2>Cambiar mi contraseña</h2><form method="post" action="/ajustes/usuarios/clave">
 <label>Contraseña actual</label><input type="password" name="actual" autocomplete="current-password" required>
 <label>Nueva (mínimo 12 caracteres)</label><input type="password" name="nueva" autocomplete="new-password" required>
-<p><button>Cambiar</button></p></form></div>{% endblock %}"""
+<p><button>Cambiar</button></p></form></div>{% endif %}{% endblock %}"""
 
 REGISTRO = r"""{% extends "base.html" %}{% block title %}Registro{% endblock %}{% block body %}
 <h1>Registro</h1>

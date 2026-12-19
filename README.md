@@ -50,16 +50,42 @@ Para entrar con un nombre en lugar de la IP sin publicar el panel en Internet, c
 - **Remitentes:** cada servicio que envía en nombre del cliente se marca como autorizado o no; con eso el panel calcula el semáforo «¿listo para subir de fase?» de cada dominio (14 días y 100 correos de datos, remitentes autorizados con un 98 % de DMARC correcto).
 - **Comprobaciones DNS:** SPF con los include anidados (límite de 10 consultas y consultas vacías), longitud de las claves DKIM, selectores DKIM sacados de los propios informes, MTA-STS y TLS-RPT.
 
+## Entrar con Microsoft 365 (panel y Grafana)
+
+Opcional. Funciona aunque el servidor no esté publicado en Internet: el navegador va a Microsoft y vuelve; el servidor solo necesita salir por 443 a `login.microsoftonline.com`.
+
+**Requisito: HTTPS delante.** Microsoft solo acepta direcciones de vuelta `https://`, y el panel no enseña el botón si `OIDC_REDIRECT_URI` no empieza por `https://`. Pon un proxy (Caddy, nginx) con un certificado en el que confíen los navegadores (CA interna o ACME con DNS-01):
+- `https://<nombre>` → `panel:8080` y `https://<nombre>:3443` → `grafana:3000`, conservando la cabecera `Host` (el panel rechaza los formularios si `Host` y `Origin` no coinciden).
+- `TRUSTED_PROXIES` en `.env` = IP o red del proxy, para que el panel vea la IP real de cada usuario.
+- Publica los puertos 8080 y 3000 solo en `127.0.0.1` o en la red del proxy (`BIND_IP`), no en la LAN.
+- `<nombre>` es solo el nombre del servidor, sin puerto.
+
+**Pasos:**
+1. Entra ID → Registros de aplicaciones → Nueva: «Solo este directorio organizativo», plataforma **Web** con dos direcciones de vuelta: `https://<nombre>/auth/callback` y `https://<nombre>:3443/login/azuread`. Copia el «Id. de directorio (inquilino)» (el GUID) y el «Id. de aplicación». En «Certificados y secretos» crea un secreto y copia su **Valor** (solo se ve una vez). En «Permisos de API» deja `openid`, `profile`, `email` y `User.Read` (delegados) y pulsa «Conceder consentimiento de administrador».
+2. Aplicaciones empresariales → la aplicación → Propiedades: «¿Se requiere asignación?» = **Sí**; en «Usuarios y grupos» asigna quién entra (asignar un grupo exige Entra ID P1/P2; sin esa licencia, asigna personas una a una).
+3. En `.env`: `OIDC_TENANT_ID`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `OIDC_REDIRECT_URI=https://<nombre>/auth/callback`, `COOKIE_SECURE=1`; para Grafana además `GRAFANA_AZUREAD=true` y `GRAFANA_ROOT_URL=https://<nombre>:3443/`.
+4. `docker compose up -d --build` (o `docker compose up -d` si solo cambias `.env`). En «Ajustes > General», pon la dirección de las gráficas en `https://<nombre>:3443`.
+5. Prueba en este orden: el usuario local por HTTPS; una persona asignada; una no asignada (Microsoft la para).
+
+**Qué puede hacer cada uno.** En el panel no hay roles: quien entra con Microsoft 365 puede cambiar ajustes y claves, así que asigna solo a quien deba administrarlo. Los usuarios del panel (crear cuentas locales, borrar) solo los gestiona la cuenta local de administración, que queda como acceso de emergencia y no se puede borrar si es la última local. En Grafana entran como «Viewer»; el rol se puede subir a mano en Grafana y no se pisa en la siguiente entrada. Se rechazan los invitados de otras organizaciones en el panel; en Grafana los frena la asignación de Entra.
+
+**Bajas.** Saca a la persona del grupo en Entra (ya no puede volver a entrar) y después: en el panel, elimínala en «Ajustes > Usuarios» con la cuenta local (cierra su sesión abierta, que dura hasta 8 h); en Grafana, en Administración > Usuarios.
+
+**Caducidad del secreto.** Los secretos de Entra caducan (máximo 24 meses) y, al caducar, el panel y Grafana dejan de dejar entrar a la vez («Microsoft rechazó el canje (401)»; el usuario local sigue funcionando). Antes de la fecha: crea uno nuevo en Entra, cámbialo en `OIDC_CLIENT_SECRET`, `docker compose up -d`, prueba una entrada en cada uno y borra el viejo. Apunta la fecha en tu calendario o en tu PSA.
+
+**Apagarlo.** Vacía `OIDC_REDIRECT_URI` (el botón desaparece) y pon `GRAFANA_AZUREAD=false`; `docker compose up -d`. Las cuentas que se crearon con Microsoft 365 no tienen contraseña utilizable: bórralas en «Ajustes > Usuarios».
+
+**Si algo falla:**
+- No sale el botón: falta una de las cuatro variables `OIDC_*` o la dirección no es `https://`.
+- Microsoft muestra AADSTS50011: la dirección de vuelta no coincide exactamente (nombre, puerto y ruta). AADSTS50105: la persona no está asignada. AADSTS65001: falta el consentimiento de administrador.
+- «La sesión de acceso ha caducado»: tardó más de 10 minutos o entró por otra dirección (IP en vez del nombre).
+- «Ya existe un usuario …»: hay un usuario local con ese correo; bórralo (no crees usuarios locales con nombre de correo).
+- «Token no válido»: `OIDC_TENANT_ID` debe ser el GUID, no el dominio.
+- Cada rechazo queda en «Registro» como «Entrada con Microsoft 365 rechazada».
+- Si el proxy o el certificado fallan, el usuario local solo entra por HTTPS con `COOKIE_SECURE=1`: pon `COOKIE_SECURE=0`, `docker compose up -d` y entra por `http://<IP>:8080`.
+
 ## Hoja de ruta
 - **Informe mensual en PDF** por cliente.
 - **DMARC alojado por CNAME** en un dominio del MSP.
 - **Otros PSA** (Autotask, HaloPSA).
 
-### Entrar con Microsoft 365 (panel y Grafana)
-
-Funciona aunque el servidor no esté publicado en Internet: el navegador va a Microsoft y vuelve; el servidor solo necesita salir a `login.microsoftonline.com`.
-
-1. En Entra ID, registra una aplicación de un solo inquilino con estas direcciones de vuelta (web): `https://<panel>/auth/callback` y `https://<panel>:3443/login/azuread`. Crea un secreto.
-2. En su aplicación empresarial activa «Asignación requerida» y asigna solo el grupo que pueda entrar.
-3. En `.env`: `OIDC_TENANT_ID`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `OIDC_REDIRECT_URI=https://<panel>/auth/callback`, `COOKIE_SECURE=1`; para Grafana además `GRAFANA_AZUREAD=true` y `GRAFANA_ROOT_URL=https://<panel>:3443/`.
-4. `docker compose up -d`. El usuario local de administración sigue funcionando como acceso de emergencia. En Grafana, las cuentas de Microsoft 365 entran como «Viewer».

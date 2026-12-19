@@ -28,11 +28,12 @@ env.filters["fecha"] = lambda d: d.astimezone(TZ).strftime("%d-%m-%Y %H:%M") if 
 env.filters["dia"] = lambda d: d.astimezone(TZ).strftime("%d-%m-%Y") if d else "—"
 def _grafana(base, cliente=None):
     """Enlace al tablero DMARC de Grafana (no a su portada), opcionalmente filtrado por cliente."""
-    base = (base or "").strip().rstrip("/")
-    if not base:
+    p = urlparse((base or "").strip())
+    if p.scheme not in ("http", "https") or not p.netloc:
         return ""
-    url = base if "/d/" in base else base + "/d/dmarc-clientes"
-    return url + ("&" if "?" in url else "?") + urlencode({"var-cliente": cliente}) if cliente else url
+    path = p.path if "/d/" in p.path else p.path.rstrip("/") + "/d/dmarc-clientes"
+    q = "&".join(x for x in (p.query, urlencode({"var-cliente": cliente}) if cliente else "") if x)
+    return f"{p.scheme}://{p.netloc}{path}" + (f"?{q}" if q else "")
 
 
 env.filters["grafana"] = _grafana
@@ -220,12 +221,31 @@ def sso_login(request: Request):
     return resp
 
 
+def _hop(url="/", msg=None):
+    """Vuelta desde Microsoft: la cookie de sesión es Strict y no viaja en la cadena de saltos de otro sitio,
+    así que una página propia hace el último salto. Si hay error, se enseña aquí mismo."""
+    from html import escape
+    body = (f'<!doctype html><meta charset="utf-8"><title>Entrar</title><body style="font-family:sans-serif;max-width:560px;margin:60px auto">'
+            f'<p>No se pudo entrar con Microsoft 365: {escape(msg)}.</p><p><a href="/login">Volver a la entrada</a></p>'
+            if msg else f'<!doctype html><meta http-equiv="refresh" content="0;url={url}"><a href="{url}">Continuar</a>')
+    resp = HTMLResponse(body)
+    resp.headers["Cache-Control"] = "no-store"
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    resp.delete_cookie(sso.COOKIE, path="/auth")
+    return resp
+
+
 @app.get("/auth/callback")
 def sso_callback(request: Request, code: str = "", state: str = "", error: str = ""):
     ip = request.client.host if request.client else "?"
     if not sso.enabled():
         return go("/login")
+    kip = client_key(ip)
+    if peek(FAILS, kip, 300)[0] >= 10:
+        return _hop(msg="demasiados intentos; espera unos minutos")
     try:
+        if not request.cookies.get(sso.COOKIE):
+            raise sso.SSOError("la sesión de acceso ha caducado; vuelve a intentarlo")
         if error:
             raise sso.SSOError("Microsoft no ha permitido la entrada (¿estás en el grupo autorizado?)")
         oid, user, nombre = sso.finish(request.cookies.get(sso.COOKIE), state, code)
@@ -241,20 +261,15 @@ def sso_callback(request: Request, code: str = "", state: str = "", error: str =
             if not u:
                 raise sso.SSOError("no se pudo dar de alta la cuenta; vuelve a intentarlo")
     except sso.SSOError as e:
+        record(FAILS, kip, 300)
         db.audit("?", "acceso", f"Entrada con Microsoft 365 rechazada desde {ip}: {e}")
-        flash(request, "error", f"No se pudo entrar con Microsoft 365: {e}.")
-        resp = go("/login")
-        resp.delete_cookie(sso.COOKIE, path="/auth")
-        return resp
+        return _hop(msg=str(e))
     request.session.clear()
     request.session["user"] = u["username"]
     request.session["fp"] = _fp(u["pass_hash"])
     db.q("UPDATE msp_user SET last_login=now() WHERE id=%s", (u["id"],))
     db.audit(u["username"], "acceso", f"Entrada con Microsoft 365 ({nombre}) desde {ip}")
-    # la vuelta viene de otro sitio: una página propia hace el último salto para que viaje la cookie Strict
-    resp = HTMLResponse('<!doctype html><meta http-equiv="refresh" content="0;url=/"><a href="/">Continuar</a>')
-    resp.delete_cookie(sso.COOKIE, path="/auth")
-    return resp
+    return _hop("/")
 
 
 @app.get("/logout")
@@ -568,6 +583,9 @@ async def ajustes_general_post(request: Request):
     vals = {k: f.get(k, "") for k in ("msp_name", "rua_address", "exclude_domains", "grafana_url", "ingest_interval_min")}
     vals["rua_address"] = vals["rua_address"].strip().lower().removeprefix("mailto:")
     vals["cw_auto_sync"] = "1" if f.get("cw_auto_sync") else "0"
+    if vals["grafana_url"].strip() and not _grafana(vals["grafana_url"]):
+        vals["grafana_url"] = ""
+        flash(request, "error", "La dirección de las gráficas debe empezar por http:// o https://.")
     if vals["ingest_interval_min"] and not vals["ingest_interval_min"].isdigit():
         vals["ingest_interval_min"] = "15"
     ch = db.save_settings(vals, user)
@@ -673,7 +691,8 @@ def ajustes_usuarios(request: Request):
     if not user_of(request):
         return go("/login")
     return render(request, "ajustes_usuarios.html", nav="ajustes",
-                  users=db.q("SELECT id, username, created_at, last_login FROM msp_user ORDER BY username"))
+                  users=db.q("SELECT id, username, created_at, last_login, sso_oid IS NOT NULL AS sso FROM msp_user ORDER BY username"),
+                  me_sso=bool((db.q1("SELECT sso_oid FROM msp_user WHERE username=%s", (user_of(request),)) or {}).get("sso_oid")))
 
 
 @app.post("/ajustes/usuarios/{op}")
@@ -681,6 +700,11 @@ async def ajustes_usuarios_post(request: Request, op: str):
     if not (user := user_of(request)):
         return go("/login")
     f = await request.form()
+    me = db.q1("SELECT * FROM msp_user WHERE username=%s", (user,))
+    if op in ("nuevo", "borrar") and me.get("sso_oid"):
+        # las cuentas de Microsoft 365 no crean ni borran usuarios: eso solo desde el usuario local de administración
+        flash(request, "error", "Los usuarios solo se gestionan con la cuenta local de administración.")
+        return go("/ajustes/usuarios")
     if op == "nuevo":
         u, p = f.get("username", "").strip(), f.get("password", "")
         if not re.fullmatch(r"[A-Za-z0-9._@-]{3,60}", u) or len(p) < 12:
@@ -702,7 +726,9 @@ async def ajustes_usuarios_post(request: Request, op: str):
             db.audit(user, "usuarios", "Cambio de contraseña propia")
             flash(request, "ok", "Contraseña cambiada.")
     elif op == "borrar":
-        r = db.q1("DELETE FROM msp_user WHERE id=%s AND username<>%s RETURNING username", (int(f.get("id", 0)), user))
+        r = db.q1("DELETE FROM msp_user WHERE id=%s AND username<>%s AND (sso_oid IS NOT NULL OR "
+                  "(SELECT count(*) FROM msp_user WHERE sso_oid IS NULL) > 1) RETURNING username",
+                  (int(f.get("id", 0)), user))
         if r:
             db.audit(user, "usuarios", f"Baja de {r['username']}")
             flash(request, "ok", f"Usuario {r['username']} eliminado.")
