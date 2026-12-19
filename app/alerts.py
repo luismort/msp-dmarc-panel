@@ -292,7 +292,8 @@ def _n8n_send(s, payload):
     except ValueError:
         data = {}
     if r.status_code != 200 or not data.get("ok"):
-        raise CWError(f"n8n respondió {r.status_code}: {str(data.get('error') or r.text)[:200]}")
+        # sin el cuerpo de la respuesta: el error se enseña en el panel y no debe reflejar lo que devuelva la URL
+        raise CWError(f"n8n respondió {r.status_code}" + (" (ok=false)" if r.status_code == 200 else "") + ".")
     return data
 
 

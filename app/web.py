@@ -662,6 +662,12 @@ async def ajustes_avisos_post(request: Request):
             if vals[k] and not vals[k].replace(".", "", 1).isdigit():
                 flash(request, "error", f"El campo {k} tiene que ser un número.")
                 return go("/ajustes/avisos")
+    old = db.get_settings()
+    if vals["n8n_alert_url"] != (old.get("n8n_alert_url") or "") and not vals["n8n_alert_token"] \
+            and old.get("n8n_alert_token"):
+        # la clave no viaja a una dirección nueva sin volver a escribirla
+        db.clear_secret("n8n_alert_token", user)
+        flash(request, "error", "Ha cambiado la dirección de n8n: la clave guardada se ha borrado; escríbela otra vez.")
     ch = db.save_settings(vals, user)
     flash(request, "ok", "Guardado." if ch else "No había cambios.")
     return go("/ajustes/avisos")
