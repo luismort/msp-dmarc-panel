@@ -54,3 +54,12 @@ Para entrar con un nombre en lugar de la IP sin publicar el panel en Internet, c
 - **Informe mensual en PDF** por cliente.
 - **DMARC alojado por CNAME** en un dominio del MSP.
 - **Otros PSA** (Autotask, HaloPSA).
+
+### Entrar con Microsoft 365 (panel y Grafana)
+
+Funciona aunque el servidor no esté publicado en Internet: el navegador va a Microsoft y vuelve; el servidor solo necesita salir a `login.microsoftonline.com`.
+
+1. En Entra ID, registra una aplicación de un solo inquilino con estas direcciones de vuelta (web): `https://<panel>/auth/callback` y `https://<panel>:3443/login/azuread`. Crea un secreto.
+2. En su aplicación empresarial activa «Asignación requerida» y asigna solo el grupo que pueda entrar.
+3. En `.env`: `OIDC_TENANT_ID`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `OIDC_REDIRECT_URI=https://<panel>/auth/callback`, `COOKIE_SECURE=1`; para Grafana además `GRAFANA_AZUREAD=true` y `GRAFANA_ROOT_URL=https://<panel>:3443/`.
+4. `docker compose up -d`. El usuario local de administración sigue funcionando como acceso de emergencia. En Grafana, las cuentas de Microsoft 365 entran como «Viewer».

@@ -14,7 +14,7 @@ from jinja2 import DictLoader, Environment, select_autoescape
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.sessions import SessionMiddleware
 
-from . import alerts, db, mailbox, report, worker
+from . import alerts, db, mailbox, report, sso, worker
 from .cw import CW, CWError
 from .templates import TEMPLATES
 
@@ -160,7 +160,7 @@ def salud():
 
 @app.get("/login")
 def login_form(request: Request):
-    return render(request, "login.html")
+    return render(request, "login.html", sso_on=sso.enabled())
 
 
 @app.post("/login")
@@ -196,6 +196,50 @@ async def login(request: Request):
     db.q("UPDATE msp_user SET last_login=now() WHERE id=%s", (u["id"],))
     db.audit(u["username"], "acceso", f"Entrada desde {ip}")
     return go("/")
+
+
+@app.get("/auth/login")
+def sso_login(request: Request):
+    if not sso.enabled():
+        return go("/login")
+    url, tx = sso.start()
+    resp = RedirectResponse(url, status_code=303)
+    # cookie aparte y Lax: la de sesión es Strict y no viaja en la vuelta desde Microsoft
+    resp.set_cookie(sso.COOKIE, tx, max_age=600, httponly=True, samesite="lax", path="/auth",
+                    secure=os.environ.get("COOKIE_SECURE") == "1")
+    return resp
+
+
+@app.get("/auth/callback")
+def sso_callback(request: Request, code: str = "", state: str = "", error: str = ""):
+    ip = request.client.host if request.client else "?"
+    if not sso.enabled():
+        return go("/login")
+    try:
+        if error:
+            raise sso.SSOError("Microsoft no ha permitido la entrada (¿estás en el grupo autorizado?)")
+        user, nombre = sso.finish(request.cookies.get(sso.COOKIE), state, code)
+    except sso.SSOError as e:
+        db.audit("?", "acceso", f"Entrada con Microsoft 365 rechazada desde {ip}: {e}")
+        flash(request, "error", f"No se pudo entrar con Microsoft 365: {e}.")
+        resp = go("/login")
+        resp.delete_cookie(sso.COOKIE, path="/auth")
+        return resp
+    u = db.q1("SELECT * FROM msp_user WHERE username=%s", (user,))
+    if not u:
+        # cuenta de Microsoft 365: sin contraseña local utilizable (el formato no es el de check_pw)
+        db.q("INSERT INTO msp_user (username, pass_hash) VALUES (%s, %s) ON CONFLICT (username) DO NOTHING",
+             (user, "sso$" + os.urandom(16).hex()))
+        u = db.q1("SELECT * FROM msp_user WHERE username=%s", (user,))
+    request.session.clear()
+    request.session["user"] = u["username"]
+    request.session["fp"] = _fp(u["pass_hash"])
+    db.q("UPDATE msp_user SET last_login=now() WHERE id=%s", (u["id"],))
+    db.audit(u["username"], "acceso", f"Entrada con Microsoft 365 ({nombre}) desde {ip}")
+    # la vuelta viene de otro sitio: una página propia hace el último salto para que viaje la cookie Strict
+    resp = HTMLResponse('<!doctype html><meta http-equiv="refresh" content="0;url=/"><a href="/">Continuar</a>')
+    resp.delete_cookie(sso.COOKIE, path="/auth")
+    return resp
 
 
 @app.get("/logout")

@@ -59,10 +59,12 @@ code{background:#eef1f5;padding:1px 5px;border-radius:4px;font-size:12px}
 LOGIN = r"""{% extends "base.html" %}{% block title %}Entrar{% endblock %}{% block body %}
 <div class="card" style="max-width:380px;margin:80px auto">
 <h1>{{ msp_name }} · DMARC</h1>
+{% if sso_on %}<p><a class="btn" href="/auth/login" style="display:block;text-align:center">Entrar con Microsoft 365</a></p>
+<details><summary class="small muted">Acceso de emergencia (usuario local)</summary>{% endif %}
 <form method="post" action="/login">
 <label>Usuario</label><input type="text" name="username" autocomplete="username" required autofocus>
 <label>Contraseña</label><input type="password" name="password" autocomplete="current-password" required>
-<p><button>Entrar</button></p></form></div>{% endblock %}"""
+<p><button>Entrar</button></p></form>{% if sso_on %}</details>{% endif %}</div>{% endblock %}"""
 
 AJ_NAV = r"""<div class="row" style="margin-bottom:14px">
 <a class="btn {{ '' if sub=='general' else 'sec' }}" href="/ajustes/general">General</a>
