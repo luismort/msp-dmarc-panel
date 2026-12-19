@@ -9,6 +9,7 @@ RUN pip install --no-cache-dir \
       python-multipart==0.0.20 \
       itsdangerous==2.2.0 \
       tzdata==2025.1 \
+      fpdf2==2.8.3 \
  && mkdir -p /data && chown parsedmarc:parsedmarc /data
 
 WORKDIR /opt/dmarc-msp

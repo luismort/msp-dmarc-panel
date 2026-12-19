@@ -1,0 +1,3 @@
+Montserrat (Julieta Ulanovsky y colaboradores), licencia SIL Open Font License 1.1:
+https://openfontlicense.org — https://github.com/JulietaUla/Montserrat
+Se usa solo para el informe mensual en PDF. Si falta, el informe sale con Helvetica.

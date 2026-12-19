@@ -9,12 +9,12 @@ from zoneinfo import ZoneInfo
 
 import psycopg
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
 from jinja2 import DictLoader, Environment, select_autoescape
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.sessions import SessionMiddleware
 
-from . import alerts, db, mailbox, worker
+from . import alerts, db, mailbox, report, worker
 from .cw import CW, CWError
 from .templates import TEMPLATES
 
@@ -318,6 +318,25 @@ def cliente(request: Request, cid: int):
     avisos = db.q("SELECT * FROM msp_alert WHERE client_id=%s AND state='abierto' ORDER BY baseline, id DESC", (cid,))
     return render(request, "cliente.html", c=c, doms=doms, fuentes=fuentes, avisos=avisos,
                   listo=alerts.ticket_ready(db.get_settings()), nav="clientes")
+
+
+@app.get("/clientes/{cid}/informe.pdf")
+def cliente_informe(request: Request, cid: int, mes: str = ""):
+    if not (user := user_of(request)):
+        return go("/login")
+    if mes and not re.fullmatch(r"\d{4}-\d{2}", mes):
+        flash(request, "error", "Mes no válido (formato AAAA-MM).")
+        return go(f"/clientes/{cid}")
+    try:
+        pdf, nombre = report.render(cid, mes or None)
+    except (ValueError, psycopg.Error) as e:
+        flash(request, "error", f"No se pudo generar el informe: {type(e).__name__}.")
+        return go(f"/clientes/{cid}")
+    if pdf is None:
+        return go("/clientes")
+    db.audit(user, "informe_pdf", f"cliente {cid} mes {mes or 'anterior'}")
+    return Response(pdf, media_type="application/pdf",
+                    headers={"Content-Disposition": f'attachment; filename="{nombre}"', "Cache-Control": "no-store"})
 
 
 @app.post("/clientes/{cid}/dominio")

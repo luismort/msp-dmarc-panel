@@ -122,6 +122,7 @@ CLIENTES = r"""{% extends "base.html" %}{% block title %}Clientes{% endblock %}{
 CLIENTE = r"""{% extends "base.html" %}{% block title %}{{ c.name }}{% endblock %}{% block body %}
 <p class="small"><a href="/clientes">← Clientes</a></p>
 <div class="row"><h1>{{ c.name }}</h1><div class="right row">
+<form class="inline" method="get" action="/clientes/{{ c.id }}/informe.pdf"><input type="month" name="mes" style="max-width:150px" title="Mes del informe (vacío = mes anterior)"> <button class="sec">Informe PDF del mes</button></form>
 <form class="inline" method="post" action="/clientes/{{ c.id }}/dns"><button class="sec">Comprobar DNS ahora</button></form>
 <form class="inline" method="post" action="/clientes/{{ c.id }}/ignorar"><button class="sec">{{ 'Volver a incluir' if c.ignored else 'Ignorar este cliente' }}</button></form></div></div>
 <p class="muted small">{{ c.identifier or '' }} {% if c.cw_company_id %}· ConnectWise #{{ c.cw_company_id }}{% endif %} · {{ c.agreements or 'sin acuerdos' }}{% if c.website %} · {{ c.website }}{% endif %}</p>
