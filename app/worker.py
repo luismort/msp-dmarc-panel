@@ -118,14 +118,14 @@ def check_dns(domains=None):
             alerts.from_dns(d, prev["data"] if prev else None, data)
         except Exception:
             log.exception("Avisos DNS de %s", d)
-    extra = alerts.auto_tickets()
+    extra = " ".join(x for x in (alerts.auto_tickets(), alerts.close_resolved()) if x)
     return f"{len(domains)} dominios comprobados: " + ", ".join(f"{k} {v}" for k, v in counts.most_common()) + \
         (" " + extra if extra else "")
 
 
 def check_reports():
     msg = alerts.from_reports()
-    extra = alerts.auto_tickets()
+    extra = " ".join(x for x in (alerts.auto_tickets(), alerts.close_resolved()) if x)
     return msg + (" " + extra if extra else "")
 
 

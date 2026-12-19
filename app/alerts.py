@@ -9,6 +9,8 @@ y no propone ticket: el ticket es para lo que EMPEORA, no para el estado de siem
 """
 import hashlib
 
+import requests
+
 from . import db
 from .cw import CW, CWError
 
@@ -181,7 +183,13 @@ def ticket_candidate(a, s):
             and LV.get(a["level"], 0) >= LV.get(s.get("alert_min_level") or "aviso", 2))
 
 
+def via_n8n(s):
+    return s.get("alert_ticket_via") == "n8n"
+
+
 def ticket_ready(s):
+    if via_n8n(s):  # el flujo de n8n del MSP pone tablero, tipo y estado; el panel solo necesita la URL y la clave
+        return (s.get("n8n_alert_url") or "").startswith("https://") and bool(s.get("n8n_alert_token"))
     w_pub, w_priv = bool(s.get("cw_write_public_key")), bool(s.get("cw_write_private_key"))
     if w_pub != w_priv:
         return False  # media pareja de claves de escritura: no se usan las de lectura en silencio
@@ -215,13 +223,15 @@ def create_ticket(alert_id, username):
         raise CWError("El dominio ya no está vigilado para este cliente: no se abre ticket.")
     if not ticket_ready(s):
         raise CWError("Faltan datos del ticket en Ajustes > Avisos y tickets.")
-    cw = _cw_write(s)
+    cw = None if via_n8n(s) else _cw_write(s)
     # reserva: un doble clic o el modo automático a la vez no pueden abrir dos tickets
     if not db.q1("""UPDATE msp_alert SET ticket_state='creando', ticket_detail=%s
                     WHERE id=%s AND ticket_id IS NULL AND coalesce(ticket_state, '') <> 'creando' RETURNING id""",
                  (f"por {username}", alert_id)):
         raise CWError("Ya se está abriendo el ticket de este aviso.")
     try:
+        if cw is None:
+            return _open_n8n(s, a, alert_id, username)
         return _open(cw, s, a, alert_id, username)
     except Exception as e:  # cualquier fallo deja el aviso en «error» (nunca bloqueado en «creando»)
         db.q("UPDATE msp_alert SET ticket_state='error', ticket_detail=%s WHERE id=%s AND ticket_id IS NULL",
@@ -266,6 +276,69 @@ def _open(cw, s, a, alert_id, username):
          (t["id"], f"por {username}", alert_id))
     db.audit(username, "avisos", f"Ticket #{t['id']} abierto en ConnectWise para el aviso #{alert_id} ({a['domain']})")
     return t["id"]
+
+
+def _n8n_send(s, payload):
+    """Envía PROBLEM o RECOVERY al flujo «Alertas → ConnectWise» de n8n. Devuelve su respuesta (action, ticket_id)."""
+    try:
+        r = requests.post(s["n8n_alert_url"], json=payload, timeout=90, allow_redirects=False,
+                          headers={"X-Alert-Token": s["n8n_alert_token"]})
+    except requests.RequestException as e:
+        raise CWError(f"No se pudo contactar con n8n: {e.__class__.__name__}")
+    if r.status_code == 401:
+        raise CWError("n8n rechazó la clave del panel (401).")
+    try:
+        data = r.json()
+    except ValueError:
+        data = {}
+    if r.status_code != 200 or not data.get("ok"):
+        raise CWError(f"n8n respondió {r.status_code}: {str(data.get('error') or r.text)[:200]}")
+    return data
+
+
+def _payload(a, state):
+    return {"state": state, "host": a["domain"], "service": _marca(a["id"]), "output": a["que"],
+            "cw_company_id": int(a["cw_company_id"]), "nivel": a["level"], "aviso_id": int(a["id"])}
+
+
+def _open_n8n(s, a, alert_id, username):
+    # si ya hay un ticket abierto con esta marca (reintento tras error), n8n le añade una nota y devuelve el mismo
+    p = _payload(a, "PROBLEM")
+    p["analisis_interno"] = (f"Qué pasa:\n{a['que']}\n\nCómo resolverlo:\n{a['como']}\n\n"
+                             f"Dominio: {a['domain']}. Detectado por el panel DMARC el "
+                             f"{a['first_seen'].strftime('%d-%m-%Y %H:%M')} UTC (aviso #{a['id']}). "
+                             f"Ticket pedido por: {username}.")
+    data = _n8n_send(s, p)
+    tid = data.get("ticket_id")
+    if not str(tid or "").isdigit():
+        raise CWError(f"n8n no devolvió el número de ticket (acción: {data.get('action')}).")
+    db.q("UPDATE msp_alert SET ticket_id=%s, ticket_state='creado', ticket_detail=%s WHERE id=%s",
+         (int(tid), f"por {username} (vía n8n)", alert_id))
+    db.audit(username, "avisos", f"Ticket #{tid} en ConnectWise (vía n8n) para el aviso #{alert_id} ({a['domain']})")
+    return int(tid)
+
+
+def close_resolved():
+    """Vía n8n: los avisos resueltos con ticket abierto mandan RECOVERY y n8n cierra el ticket.
+    Los descartados no: descartar es una decisión de una persona sobre el aviso, no sobre el ticket."""
+    s = db.get_settings()
+    if not via_n8n(s) or not ticket_ready(s):
+        return ""
+    hechos, errores = 0, 0
+    for a in db.q("""SELECT a.*, c.cw_company_id FROM msp_alert a JOIN msp_client c ON c.id=a.client_id
+                     WHERE a.state='resuelto' AND a.ticket_id IS NOT NULL AND a.ticket_state='creado'
+                       AND c.cw_company_id IS NOT NULL ORDER BY a.id"""):
+        try:
+            data = _n8n_send(s, _payload(a, "RECOVERY"))
+            db.q("UPDATE msp_alert SET ticket_state='cerrado' WHERE id=%s AND state='resuelto'", (a["id"],))
+            db.audit("sistema", "avisos", f"Aviso #{a['id']} resuelto: ticket #{a['ticket_id']} "
+                     + ("cerrado" if data.get("action") == "close" else "ya no estaba abierto"))
+            hechos += 1
+        except CWError as e:
+            errores += 1
+            db.audit("sistema", "avisos", f"No se pudo cerrar el ticket del aviso #{a['id']}: {e}")
+    return f"Tickets cerrados por resolución: {hechos}" + (f", {errores} con error." if errores else ".") \
+        if (hechos or errores) else ""
 
 
 def auto_tickets():

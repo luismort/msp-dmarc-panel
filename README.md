@@ -46,6 +46,7 @@ Para entrar con un nombre en lugar de la IP sin publicar el panel en Internet, c
 ## Avisos y tickets
 - **Qué avisa:** problemas nuevos en el DNS (lo que ya estaba mal el primer día queda como «situación de partida»), cambios en los registros DMARC o SPF, remitentes nuevos, picos de fallos y suplantación con p=none.
 - **Tickets en ConnectWise** con el qué pasa y el cómo resolverlo dentro. Tres escalones (Ajustes > Avisos y tickets): apagados, supervisados (una persona pulsa «Crear ticket», por defecto) o automáticos. Admite claves de escritura aparte de las de lectura.
+- **Dos vías para abrir el ticket:** directa (el panel llama a la API de ConnectWise) o por un webhook de n8n del MSP. Por n8n, el panel envía `PROBLEM`/`RECOVERY` con la cabecera `X-Alert-Token`, la empresa de ConnectWise y la marca `DMARC-AVISO-<n>`; n8n abre el ticket, añade una nota si el problema se repite con el ticket abierto y lo cierra cuando el aviso se resuelve. El webhook responde `{ok, action, ticket_id}`.
 - **Remitentes:** cada servicio que envía en nombre del cliente se marca como autorizado o no; con eso el panel calcula el semáforo «¿listo para subir de fase?» de cada dominio (14 días y 100 correos de datos, remitentes autorizados con un 98 % de DMARC correcto).
 - **Comprobaciones DNS:** SPF con los include anidados (límite de 10 consultas y consultas vacías), longitud de las claves DKIM, selectores DKIM sacados de los propios informes, MTA-STS y TLS-RPT.
 

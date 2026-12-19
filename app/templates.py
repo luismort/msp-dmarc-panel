@@ -268,7 +268,7 @@ Tickets: <b>{{ {'apagado':'apagados','supervisado':'supervisados (pulsa «Crear 
 <td><a href="/clientes/{{ a.client_id }}">{{ a.cliente }}</a></td><td>{{ a.domain }}</td>
 <td>{{ a.que }}<div class="como small muted">Cómo: {{ a.como }}</div></td>
 <td class="small">{{ a.first_seen|fecha }}{% if a.state!='abierto' %}<div class="muted">{{ a.state }} {{ a.resolved_at|fecha }}</div>{% endif %}</td>
-<td>{% if a.ticket_id %}<span class="tag lv-ok">#{{ a.ticket_id }}</span>{% elif a.ticket_state=='error' %}<span class="tag lv-critico" title="{{ a.ticket_detail }}">error</span><div class="small muted">{{ (a.ticket_detail or '')[:120] }}</div>{% elif a.candidato %}<span class="small muted">propuesto</span>{% else %}—{% endif %}</td>
+<td>{% if a.ticket_id %}<span class="tag lv-ok">#{{ a.ticket_id }}</span>{% if a.ticket_state=='cerrado' %} <span class="small muted">cerrado</span>{% endif %}{% elif a.ticket_state=='error' %}<span class="tag lv-critico" title="{{ a.ticket_detail }}">error</span><div class="small muted">{{ (a.ticket_detail or '')[:120] }}</div>{% elif a.candidato %}<span class="small muted">propuesto</span>{% else %}—{% endif %}</td>
 <td style="white-space:nowrap">{% if a.state=='abierto' %}{% if not a.ticket_id and s.alert_ticket_mode!='apagado' and a.cw_company_id and listo %}<form class="inline" method="post" action="/avisos/{{ a.id }}/ticket"><button class="mini {{ '' if a.candidato else 'sec' }}">Crear ticket</button></form>{% endif %}
 <form class="inline" method="post" action="/avisos/{{ a.id }}/descartar"><button class="mini sec">Descartar</button></form>
 {% elif a.state=='descartado' %}<form class="inline" method="post" action="/avisos/{{ a.id }}/reabrir"><button class="mini sec">Reabrir</button></form>{% endif %}</td></tr>
@@ -283,7 +283,14 @@ AJ_AVISOS = r"""{% extends "base.html" %}{% block title %}Avisos y tickets{% end
 {% for k, t in [('apagado','Apagados: los avisos solo se ven en el panel'),('supervisado','Supervisados: el panel los propone y una persona pulsa «Crear ticket»'),('automatico','Automáticos: se abren solos')] %}<option value="{{ k }}" {{ 'selected' if s.alert_ticket_mode==k }}>{{ t }}</option>{% endfor %}</select>
 <label>Nivel mínimo para proponer ticket</label><select name="alert_min_level" style="max-width:260px">
 <option value="aviso" {{ 'selected' if s.alert_min_level=='aviso' }}>Aviso y crítico</option><option value="critico" {{ 'selected' if s.alert_min_level=='critico' }}>Solo crítico</option></select>
-<fieldset><legend>Datos del ticket (números de ConnectWise)</legend>
+<fieldset><legend>Cómo se abren los tickets</legend>
+<select name="alert_ticket_via" style="max-width:520px">
+<option value="cw" {{ 'selected' if s.alert_ticket_via!='n8n' }}>Directo: el panel llama a la API de ConnectWise (datos de abajo)</option>
+<option value="n8n" {{ 'selected' if s.alert_ticket_via=='n8n' }}>Por n8n: el flujo de alertas del MSP abre, anota y cierra el ticket</option></select>
+<div class="help">Por n8n, el tablero, el tipo y el estado los pone el flujo de n8n; si el problema vuelve con el ticket abierto se añade una nota, y cuando el aviso se resuelve el ticket se cierra solo.</div>
+<label>Dirección del webhook de n8n</label><input type="text" name="n8n_alert_url" value="{{ s.n8n_alert_url }}" placeholder="https://…/webhook/alertas-cw">
+<label>Clave del panel en n8n (cabecera X-Alert-Token)</label><input type="password" name="n8n_alert_token" autocomplete="new-password" placeholder="{{ '•••••••• guardada' if s.n8n_alert_token else '' }}"></fieldset>
+<fieldset><legend>Datos del ticket en modo directo (números de ConnectWise)</legend>
 <label>Tablero (board)</label><input type="text" name="cw_ticket_board_id" value="{{ s.cw_ticket_board_id }}" style="max-width:140px">
 <label>Estado inicial</label><input type="text" name="cw_ticket_status_id" value="{{ s.cw_ticket_status_id }}" style="max-width:140px">
 <label>Tipo</label><input type="text" name="cw_ticket_type_id" value="{{ s.cw_ticket_type_id }}" style="max-width:140px">

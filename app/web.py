@@ -645,12 +645,18 @@ async def ajustes_avisos_post(request: Request):
     f = await request.form()
     keys = ("alert_ticket_mode", "alert_min_level", "cw_ticket_board_id", "cw_ticket_type_id", "cw_ticket_subtype_id",
             "cw_ticket_status_id", "cw_ticket_priority_critico", "cw_ticket_priority_aviso", "cw_write_public_key",
-            "cw_write_private_key", "sender_min_msgs", "fail_spike_min", "fail_spike_pct")
+            "cw_write_private_key", "sender_min_msgs", "fail_spike_min", "fail_spike_pct",
+            "alert_ticket_via", "n8n_alert_url", "n8n_alert_token")
     vals = {k: (f.get(k) or "").strip() for k in keys}
     if vals["alert_ticket_mode"] not in ("apagado", "supervisado", "automatico"):
         vals["alert_ticket_mode"] = "supervisado"
     if vals["alert_min_level"] not in ("aviso", "critico"):
         vals["alert_min_level"] = "aviso"
+    if vals["alert_ticket_via"] not in ("cw", "n8n"):
+        vals["alert_ticket_via"] = "cw"
+    if vals["n8n_alert_url"] and not vals["n8n_alert_url"].startswith("https://"):
+        flash(request, "error", "La dirección de n8n tiene que empezar por https://")
+        return go("/ajustes/avisos")
     for k in keys:
         if k.startswith("cw_ticket_") or k in ("sender_min_msgs", "fail_spike_min", "fail_spike_pct"):
             if vals[k] and not vals[k].replace(".", "", 1).isdigit():

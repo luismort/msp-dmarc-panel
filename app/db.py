@@ -40,10 +40,12 @@ DEFAULTS = {
     "cw_ticket_board_id": "", "cw_ticket_type_id": "", "cw_ticket_subtype_id": "", "cw_ticket_status_id": "",
     "cw_ticket_priority_critico": "", "cw_ticket_priority_aviso": "",
     "cw_write_public_key": "", "cw_write_private_key": "",
+    # vía para abrir tickets: "cw" = directo con la API de ConnectWise; "n8n" = webhook de alertas del MSP
+    "alert_ticket_via": "cw", "n8n_alert_url": "", "n8n_alert_token": "",
     "sender_min_msgs": "5", "fail_spike_min": "50", "fail_spike_pct": "10",
 }
 SECRETS = {"imap_password", "graph_client_secret", "gmail_credentials", "cw_public_key", "cw_private_key",
-           "cw_write_public_key", "cw_write_private_key"}
+           "cw_write_public_key", "cw_write_private_key", "n8n_alert_token"}
 
 
 def connect():
